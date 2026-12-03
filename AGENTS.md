@@ -107,6 +107,8 @@ El desarrollo se hace por SSH remoto sobre la VM; macOS no es target (faltan `MS
 
 - `make test` necesita libcheck (`check` + `pkg-config`); sin eso el link falla.
 - `make debug` requiere `make clean` antes: los `.o` de `make` no llevan ASan/UBSan y se mezclarían.
+  Deja la marca `bin/.debug`, así que `make test` (y `make`) posteriores siguen con sanitizers hasta
+  `make clean`. Flujo: `make clean && make debug && make test`.
 - El `ulimit -n` de la VM es **524288**. El stress test tiene que dejar registrado con qué límite se corrió,
   y probarse también con `ulimit -n 1024` y `ulimit -n 4096` (el techo de `FD_SETSIZE` es 1024, ver §7).
 
