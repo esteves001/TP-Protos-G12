@@ -1,9 +1,11 @@
 #!/bin/sh
 # smoke.sh - verificación de humo de la Etapa 0 (solo hello).
+#            Las pruebas del proxy completo están en test/etapa1.sh.
 #
 # Uso: test/smoke.sh [bin/socks5d] [puerto] [valgrind|""]
 #
-# 1. 05 01 00  -> responde 05 00 y cierra.
+# 1. 05 01 00  -> responde 05 00 (y queda esperando el request; nc corta
+#                 por -w).
 # 2. 05 01 02  -> responde 05 FF y cierra (user/pass aún no soportado).
 # 3. SIGTERM   -> el servidor termina con código 0.
 set -u
