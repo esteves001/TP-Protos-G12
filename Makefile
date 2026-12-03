@@ -4,7 +4,9 @@
 #   make          -> bin/socks5d y bin/client
 #   make test     -> compila y corre tests de libcheck (test/*_test.c)
 #   make debug    -> -O0 -g -fsanitize=address,undefined
-#                    (requiere `make clean` previo: los .o de `make` no llevan ASan)
+#                    (requiere `make clean` previo: los .o de `make` no llevan ASan).
+#                    Deja la marca bin/.debug: `make test` y `make` posteriores
+#                    siguen con sanitizers hasta `make clean`.
 #   make clean
 
 CC      ?= cc
@@ -19,6 +21,16 @@ TEST_DIR   := test
 BIN_DIR    := bin
 OBJ_DIR    := $(BIN_DIR)/obj
 TEST_BIN   := $(BIN_DIR)/test
+
+# --- modo debug -------------------------------------------------------------
+# Activo si se pidió `debug` o si un `make debug` anterior dejó la marca: así
+# `make debug && make test` no linkea tests sin ASan contra objetos con ASan.
+SANITIZE    := -fsanitize=address,undefined
+DEBUG_STAMP := $(BIN_DIR)/.debug
+ifneq ($(filter debug,$(MAKECMDGOALS))$(wildcard $(DEBUG_STAMP)),)
+CFLAGS  := -O0 -g $(SANITIZE) $(filter-out -O2,$(CFLAGS))
+LDFLAGS += $(SANITIZE)
+endif
 
 SERVER := $(BIN_DIR)/socks5d
 CLIENT := $(BIN_DIR)/client
@@ -73,9 +85,8 @@ $(TEST_BIN)/%: $(TEST_DIR)/%.c $(LIB_OBJS) | dirs
 test: $(TEST_BINS)
 	@rc=0; for t in $(TEST_BINS); do echo "== $$t"; $$t || rc=1; done; exit $$rc
 
-debug: CFLAGS := -O0 -g -fsanitize=address,undefined $(filter-out -O2,$(CFLAGS))
-debug: LDFLAGS += -fsanitize=address,undefined
 debug: all
+	@touch $(DEBUG_STAMP)
 
 clean:
 	rm -rf $(BIN_DIR)
