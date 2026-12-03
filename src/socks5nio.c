@@ -211,6 +211,15 @@ socksv5_pool_destroy(void) {
 /** obtiene el struct (socks5 *) desde la llave de selección  */
 #define ATTACHMENT(key) ( (struct socks5 *)(key)->data)
 
+/**
+ * true si el errno de un recv/send fallido indica "volvé a intentar":
+ * no es un error, se queda en el mismo estado esperando al selector.
+ */
+static bool
+io_retry(const int e) {
+    return EAGAIN == e || EWOULDBLOCK == e || EINTR == e;
+}
+
 /* declaración forward de los handlers de selección de una conexión
  * establecida entre un cliente y el proxy.
  */
@@ -316,6 +325,8 @@ hello_read(struct selector_key *key) {
                 ret = ERROR;
             }
         }
+    } else if(n == -1 && io_retry(errno)) {
+        // nada que hacer: esperar al próximo OP_READ
     } else {
         ret = ERROR;
     }
@@ -356,7 +367,9 @@ hello_write(struct selector_key *key) {
     ptr = buffer_read_ptr(d->wb, &count);
     n = send(key->fd, ptr, count, MSG_NOSIGNAL);
     if(n == -1) {
-        ret = ERROR;
+        if(!io_retry(errno)) {
+            ret = ERROR;
+        }
     } else {
         buffer_read_adv(d->wb, n);
         if(!buffer_can_read(d->wb)) {
