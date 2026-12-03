@@ -66,7 +66,7 @@ https://claude.ai/artifact/QMrypgpZewyf7eTvTvWphU
 │   ├── log.c/h           registro de acceso
 │   └── admin.c/h         servidor del protocolo de administración
 ├── client/               cliente del protocolo de administración
-├── test/                 *_test.c (libcheck), tests.h (helpers cátedra) y scripts de stress
+├── test/                 *_test.c (libcheck), tests.h (helpers cátedra), smoke.sh, etapa1.sh y scripts de stress
 ├── docs/
 │   ├── protocolo-admin.txt   especificación del protocolo de admin (estilo RFC)
 │   ├── informe.pdf
@@ -91,6 +91,7 @@ ulimit -n 4096
 ./bin/socks5d -p 1080 -P 8080 -u juan:1234
 ./bin/client -P 8080 ...
 test/smoke.sh bin/socks5d 1080 [valgrind]   # humo: hello 05 01 00 → 05 00, 05 01 02 → 05 FF, SIGTERM → 0
+test/etapa1.sh bin/socks5d 1080 [valgrind]  # proxy contra origin local: 200 MB + RSS, REP 05/07/08, de a un byte, concurrencia
 
 # probar a mano
 curl --socks5-hostname juan:1234@127.0.0.1:1080 http://example.com   # manda el FQDN al proxy
@@ -250,7 +251,7 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
 Mantener esta sección al día. Marcar con `[x]` lo terminado.
 
 - [x] Etapa 0 (cerrada 2026-11-24, rama `etapa-0` → `main`): patches aplicados, Makefile con deps automáticas, compila sin warnings, 7 suites de libcheck al 100 % (incluye `hello_test`), humo `test/smoke.sh` ok bajo valgrind y ASan/UBSan, `fcntl` y `stm.h` corregidos, `args` integrado en `main`, `hello` implementado, `socks5nio.c` compila con TODOs de etapa 1.
-- [ ] Etapa 1: hello + request IPv4 + connecting + copy. Hito: `curl --socks5 127.0.0.1:1080 http://1.1.1.1`.
+- [x] Etapa 1 (2026-12-03, ramas `etapa-1-request` → `etapa-1-proxy`, falta merge a `main`): hello + request IPv4 + connecting + copy. Hito: `curl --socks5 127.0.0.1:1080 http://1.1.1.1` ok. `request.{h,c}` con 22 checks de libcheck; estados REQUEST_READ, CONNECTING, REQUEST_WRITE y COPY (backpressure + half-close) en `socks5nio.c`; IPv6 y FQDN responden REP 08 hasta la etapa 2. `test/etapa1.sh` ok normal, bajo valgrind (0 errores, sin leaks) y con ASan/UBSan; corrido en x86_64 (Ubuntu 22.04, valgrind 3.18.1). `make test` funciona después de `make debug` (marca `bin/.debug`).
 - [ ] Etapa 2: IPv6, FQDN con thread, iteración de addrinfo, errno → REP, escucha IPv6.
 - [ ] Etapa 3: users + auth RFC 1929. Hito: `curl --socks5-hostname user:pass@...`.
 - [ ] Etapa 4: log de acceso + métricas.
