@@ -19,7 +19,8 @@ make clean && make debug   # -O0 -g -fsanitize=address,undefined (requiere clean
 Flags: `-std=c11 -pedantic -Wall -Wextra -D_POSIX_C_SOURCE=200809L`. Compila sin warnings.
 Las dependencias entre `.c` y headers se generan solas (`-MMD -MP`).
 
-Dependencias (Ubuntu): `build-essential git valgrind check pkg-config curl netcat-openbsd iperf3`.
+Dependencias (Ubuntu): `build-essential git valgrind check pkg-config curl netcat-openbsd iperf3 xxd python3`
+(`python3` solo lo usa `test/etapa1.sh`).
 Target: Linux. macOS no es target.
 
 ## Verificar
