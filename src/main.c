@@ -94,8 +94,11 @@ main(const int argc, char **argv) {
     }
     const struct selector_init conf = {
         .signal = SIGALRM,
+        // 1 s (el esqueleto usaba 10): aunque no haya actividad, el loop
+        // vuelve a tiempo para que socksv5_sweep cierre las conexiones con
+        // plazo vencido.
         .select_timeout = {
-            .tv_sec  = 10,
+            .tv_sec  = 1,
             .tv_nsec = 0,
         },
     };
@@ -127,6 +130,7 @@ main(const int argc, char **argv) {
             err_msg = "serving";
             goto finally;
         }
+        socksv5_sweep(selector);
     }
     // salida normal por SIGTERM/SIGINT: err_msg queda en NULL y ret en 0.
     // (el esqueleto seteaba err_msg = "closing" y terminaba con perror y
