@@ -30,7 +30,9 @@
 #      cierra, el proxy lo suelta por plazo
 #  11. clientes que se van (RST) mientras se conecta a una IP que no
 #      responde: el proxy libera sus fds enseguida
-#  12. SIGTERM -> el proxy termina con 0 (bajo valgrind: sin errores ni leaks)
+#  12. clientes que reciben 05 FF y no cierran: el proxy los suelta en <= 10 s
+#      (RFC 1928 §6)
+#  13. SIGTERM -> el proxy termina con 0 (bajo valgrind: sin errores ni leaks)
 set -u
 
 BIN=${1:-bin/socks5d}
@@ -388,7 +390,35 @@ else
     bad "clientes que se van durante el connect: fds antes/después = '$fds'"
 fi
 
-# ---------------------------------------------------------------- 12. SIGTERM
+# ---------------------------------------------------------------- 12. plazo de CLOSING
+# 10 clientes reciben 05 FF y se quedan quietos sin cerrar. RFC 1928 §6 pide
+# cerrar a lo sumo 10 s después de un reply de error: el proxy tiene que
+# soltarlos por plazo (SOCKS5_LINGER_SECONDS = 5, revisado cada 1 s).
+out=$(timeout 30 python3 -I - "$PORT" "$proxy_pid" <<'EOF'
+import os, socket, sys, time
+port, pid = int(sys.argv[1]), int(sys.argv[2])
+nfds = lambda: len(os.listdir(f"/proc/{pid}/fd"))
+base, cs = nfds(), []
+for _ in range(10):
+    c = socket.create_connection(("127.0.0.1", port))
+    c.sendall(b"\x05\x01\x02")
+    assert c.recv(2) == b"\x05\xff" and c.recv(10) == b""   # reply + FIN
+    cs.append(c)                          # quietos, sin cerrar
+t0 = time.time()
+held = nfds() > base
+while nfds() > base and time.time() - t0 < 12:
+    time.sleep(0.2)
+print(f"{'retenidos' if held else 'no-retenidos'} {nfds() - base} {time.time() - t0:.0f}")
+EOF
+)
+set -- $out
+if [ "${1:-}" = retenidos ] && [ "${2:-}" = 0 ] && [ "${3:-99}" -le 10 ]; then
+    ok "05 FF a clientes que no cierran: el proxy los suelta a los ${3}s (<= 10 s)"
+else
+    bad "plazo de CLOSING: '$out' (esperaba retenidos 0 <=10)"
+fi
+
+# ---------------------------------------------------------------- 13. SIGTERM
 proxy_alive || bad "el proxy murió durante las pruebas"
 kill -TERM "$proxy_pid"
 wait "$proxy_pid"; rc=$?
