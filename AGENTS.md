@@ -284,16 +284,18 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   keep-alive).
   - `request.{h,c}` con 22 checks; estados REQUEST_READ, CONNECTING, REQUEST_WRITE, COPY y CLOSING en
     `socks5nio.c`. IPv6 y FQDN responden REP 08 hasta la etapa 2.
-  - Dos code reviews corregidos: `FD_CLR` de `slave_*` en `selector_unregister_fd` + `getpeername` antes del
+  - Tres code reviews corregidos: `FD_CLR` de `slave_*` en `selector_unregister_fd` + `getpeername` antes del
     REP 00; estado CLOSING (cierre con FIN tras un reply de error, sin leer sin aviso del selector); OP_READ
     del cliente en CONNECTING (cliente caído libera fds, half-close respetado); `copy_fail` (un error en un
-    lado no tira el buffer hacia el otro); Makefile rechaza `make clean all` y `make debug` sobre objetos
-    normales.
-  - Verificado: 8 suites de libcheck, `test/smoke.sh` y `test/etapa1.sh` (12 casos; el 10 y el 11 fallan con
-    el código anterior a los reviews) normal, bajo valgrind (0 errores, sin leaks) y con ASan/UBSan, en
-    x86_64 (Ubuntu 22.04, valgrind 3.18.1). Falta correrlo en la VM aarch64 de referencia.
-  - Pendientes que pasan a otras etapas: timeout de connect y de CLOSING (RFC 1928 §6: cerrar ≤ 10 s tras un
-    REP de error) en 2/6; `SOCKS5_BUFFER_SIZE` fijo en 4096 (etapa 5).
+    lado no tira el buffer hacia el otro, y al lado sano se le sigue leyendo para no cerrarle con RST);
+    plazos por conexión + `socksv5_sweep` (CLOSING y espera tras `copy_fail` cierran en ≤ 6 s); Makefile
+    rechaza `make clean all` y `make debug` sobre objetos normales, sin make recursivo.
+  - Verificado: 8 suites de libcheck, `test/smoke.sh` y `test/etapa1.sh` (13 casos; el 4 con 256 KB, el 10,
+    el 11 y el 12 fallan con el código anterior a los fixes) normal, bajo valgrind (0 errores, sin leaks) y
+    con ASan/UBSan, en x86_64 (Ubuntu 22.04, valgrind 3.18.1). Falta correrlo en la VM aarch64 de referencia.
+  - Pendientes que pasan a otras etapas: timeout de connect (etapa 2, con el mecanismo de plazos);
+    timeouts de inactividad en HELLO/REQUEST/COPY (etapa 6); `SOCKS5_BUFFER_SIZE` y `SOCKS5_LINGER_SECONDS`
+    desde la configuración (etapa 5).
 - [ ] Etapa 2: IPv6, FQDN con thread, iteración de addrinfo, errno → REP, escucha IPv6. **Antes de RESOLV**:
   resolver el aviso de DNS a la conexión equivocada (ver §7): guardar `data` en el job y compararlo con
   `item->data`, o descartar los jobs del fd al desregistrar.
@@ -306,11 +308,11 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
 
 ### Estado actual (2026-12-04)
 
-- Rama de trabajo: `etapa-1-proxy`. Los cambios de los code reviews de la Etapa 1 están **sin commitear**.
+- Rama de trabajo: `etapa-1-proxy`, todo commiteado y **sin pushear**; falta el merge a `main`.
 - Qué funciona: proxy SOCKS5 sin autenticación hacia destinos IPv4 (probado con HTTP, HTTPS y keep-alive; sirve para cualquier TCP),
   conexiones persistentes, backpressure, errores REP 05/07/08.
-- Qué no: FQDN e IPv6 (REP 08), usuario/contraseña (`05 01 02` → `05 FF`), timeouts, log, métricas, admin,
-  cliente, informe.
+- Qué no: FQDN e IPv6 (REP 08), usuario/contraseña (`05 01 02` → `05 FF`), timeout de connect y de
+  inactividad (solo hay plazo tras un error), log, métricas, admin, cliente, informe.
 - Decisiones abiertas del grupo: `python3` como dependencia de test (§2.4, lo usa `test/etapa1.sh`);
   `select` vs `poll` (§7); formato del protocolo de admin; política de auth (¿con usuarios cargados se exige
   `0x02`?).
