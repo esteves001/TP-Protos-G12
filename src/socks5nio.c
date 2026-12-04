@@ -118,7 +118,9 @@ enum socks_v5state {
      * Transiciones:
      *   - COPY  mientras quede alguna dirección abierta
      *   - DONE  cuando se cerraron ambas direcciones
-     *   - ERROR ante cualquier error de IO
+     *   - ERROR solo ante error del selector. Un error de IO en un fd
+     *           cierra ese lado (copy_fail) y se sigue vaciando hacia el
+     *           otro lo que ya estaba en el buffer.
      */
     COPY,
 
@@ -894,6 +896,22 @@ copy_start(struct selector_key *key) {
     return copy_next(key->s, c);
 }
 
+/**
+ * error de IO en `d->fd' (ECONNRESET, EPIPE, ...): ese lado está muerto, no
+ * se le lee ni se le escribe más. Pero lo que ya se leyó de él y sigue en
+ * el buffer hacia el otro lado se entrega igual (p. ej. el final de una
+ * respuesta HTTP si el origin cerró mientras el cliente seguía mandando):
+ * se trata como un EOF de `d' y se deja de leer al otro, porque lo que
+ * mande ya no tiene destino.
+ */
+static unsigned
+copy_fail(fd_selector s, struct copy *d) {
+    d->duplex         = OP_NOOP;
+    d->other->duplex &= ~OP_READ;
+    copy_shutdown_if_drained(d->other);
+    return copy_next(s, d);
+}
+
 /** lee de key->fd hacia su buffer */
 static unsigned
 copy_read(struct selector_key *key) {
@@ -910,7 +928,7 @@ copy_read(struct selector_key *key) {
         d->duplex &= ~OP_READ;
         copy_shutdown_if_drained(d->other);
     } else if(!io_retry(errno)) {
-        return ERROR;
+        return copy_fail(key->s, d);
     }
     return copy_next(key->s, d);
 }
@@ -927,7 +945,7 @@ copy_write(struct selector_key *key) {
         buffer_read_adv(d->wb, n);
         copy_shutdown_if_drained(d);
     } else if(!io_retry(errno)) {
-        return ERROR;
+        return copy_fail(key->s, d);
     }
     return copy_next(key->s, d);
 }
