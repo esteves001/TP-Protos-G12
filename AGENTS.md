@@ -153,8 +153,8 @@ ejecuta `on_departure` del viejo y `on_arrival` del nuevo al saltar.
 | RESOLV | OP_NOOP (thread) | `getaddrinfo` en pthread, vuelve por `on_block_ready` | CONNECTING |
 | CONNECTING | OP_WRITE origin, OP_READ client | `connect` no bloqueante, `SO_ERROR` + `getpeername`; si falla, próxima `addrinfo`. Lo que mande el cliente va a c2o; su EOF se recuerda para COPY | REQUEST_WRITE |
 | REQUEST_WRITE | OP_WRITE client | manda `05 REP ...` (REP=00 solo si conectó) | COPY si ok, CLOSING si no |
-| COPY | READ/WRITE ambos | túnel bidireccional con backpressure; error de IO en un lado = cerrar ese lado y vaciar el buffer hacia el otro | DONE |
-| CLOSING | OP_READ client | tras un reply de error (`05 FF` o REP≠00): `shutdown(SHUT_WR)` y descartar hasta el EOF del cliente, para cerrar con FIN y no RST | DONE |
+| COPY | READ/WRITE ambos | túnel bidireccional con backpressure; error de IO en un lado (`copy_fail`) = ese lado muere, se le entrega al otro lo que quedaba en el buffer y se descarta lo que mande hasta su EOF (con plazo) | DONE |
+| CLOSING | OP_READ client | tras un reply de error (`05 FF` o REP≠00): `shutdown(SHUT_WR)` y descartar hasta el EOF del cliente, para cerrar con FIN y no RST. Plazo `SOCKS5_LINGER_SECONDS` | DONE |
 | DONE / ERROR | — | `socksv5_done` | — |
 
 Cualquier estado pasa a ERROR ante error de I/O o de parseo.
@@ -193,6 +193,16 @@ El thread no toca nada más del `struct socks5`.
 | CMD ≠ CONNECT | 07 |
 | ATYP desconocido | 08 |
 
+### Plazos (deadline por conexión)
+
+Cada `struct socks5` tiene un `deadline` (segundos de `CLOCK_MONOTONIC`, 0 = sin plazo) y está en una lista
+de conexiones vivas (`active`, desde `socks5_new` hasta que se suelta la última referencia). `main.c` llama a
+`socksv5_sweep(selector)` después de cada `selector_select`; revisa la lista como mucho una vez por segundo y
+cierra con `socksv5_done` las conexiones con plazo vencido. El `select_timeout` es 1 s para que el sweep corra
+aunque no haya actividad. Hoy lo usan CLOSING y la espera del EOF del lado sano tras `copy_fail`
+(`SOCKS5_LINGER_SECONDS` = 5, así el cierre llega en ≤ 6 s; RFC 1928 §6 pide ≤ 10 s tras un REP de error).
+Es el mecanismo a reusar para el timeout de connect (etapa 2) y los de inactividad (etapa 6).
+
 ### Estado compartido sin locks
 
 Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde el thread del selector
@@ -225,6 +235,8 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
 - `ITEMS_MAX_SIZE = FD_SETSIZE = 1024`: 500 clientes × 2 fds está al borde. Decisión pendiente: documentar el
   techo o reimplementar `selector.c` con `poll` manteniendo la interfaz de `selector.h`.
 - `listen(fd, 20)` en `main.c` es poco para el stress test; usar ≥ 128.
+- `main.c`: `select_timeout` bajado de 10 s a 1 s y llamada a `socksv5_sweep` después de cada
+  `selector_select` (ver "Plazos" en §5). Etapa 1.
 - `main.c` escucha solo en `AF_INET`. Debe soportar `-l` con IPv6.
 - `stm.h` tiene un `struct selector_key *key;` global suelto. Eliminar.
 - `args.c` tiene `-N` (disectors). Probablemente sirva para apagar el sniffer de credenciales POP3
