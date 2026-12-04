@@ -119,8 +119,9 @@ enum socks_v5state {
      *   - COPY  mientras quede alguna dirección abierta
      *   - DONE  cuando se cerraron ambas direcciones
      *   - ERROR solo ante error del selector. Un error de IO en un fd
-     *           cierra ese lado (copy_fail) y se sigue vaciando hacia el
-     *           otro lo que ya estaba en el buffer.
+     *           cierra ese lado (copy_fail): se sigue vaciando hacia el
+     *           otro lo que ya estaba en el buffer y se descarta lo que el
+     *           otro mande hasta su EOF, con plazo SOCKS5_LINGER_SECONDS.
      */
     COPY,
 
@@ -901,14 +902,33 @@ copy_shutdown_if_drained(struct copy *d) {
     }
 }
 
+/**
+ * true si un lado murió (copy_fail) y al otro ya se le entregó todo: solo
+ * queda esperar su EOF descartando lo que mande. En el cierre normal esto
+ * no pasa: un lado queda en OP_NOOP recién cuando el otro ya dio EOF.
+ */
+static bool
+copy_only_lingering(const struct copy *d) {
+    return (OP_NOOP == d->duplex && OP_READ == d->other->duplex)
+        || (OP_NOOP == d->other->duplex && OP_READ == d->duplex);
+}
+
 /** recalcula los intereses de ambos fds y decide si seguir copiando */
 static unsigned
-copy_next(fd_selector s, struct copy *d) {
+copy_next(struct selector_key *key, struct copy *d) {
+    struct socks5 *s = ATTACHMENT(key);
+
     if(OP_NOOP == d->duplex && OP_NOOP == d->other->duplex) {
         return DONE;            // ambas direcciones cerradas
     }
-    if(SELECTOR_SUCCESS != selector_set_interest(s, *d->fd, copy_interest(d))
-       || SELECTOR_SUCCESS != selector_set_interest(s, *d->other->fd,
+    if(0 == s->deadline && copy_only_lingering(d)) {
+        // el plazo corre recién ahora: mientras quedaban datos por entregar
+        // al lado sano no se lo apura
+        linger_deadline(s);
+    }
+    if(SELECTOR_SUCCESS != selector_set_interest(key->s, *d->fd,
+                                                 copy_interest(d))
+       || SELECTOR_SUCCESS != selector_set_interest(key->s, *d->other->fd,
                                                     copy_interest(d->other))) {
         return ERROR;
     }
@@ -948,23 +968,28 @@ copy_start(struct selector_key *key) {
         c->duplex &= ~OP_READ;
         copy_shutdown_if_drained(o);
     }
-    return copy_next(key->s, c);
+    return copy_next(key, c);
 }
 
 /**
  * error de IO en `d->fd' (ECONNRESET, EPIPE, ...): ese lado está muerto, no
- * se le lee ni se le escribe más. Pero lo que ya se leyó de él y sigue en
- * el buffer hacia el otro lado se entrega igual (p. ej. el final de una
- * respuesta HTTP si el origin cerró mientras el cliente seguía mandando):
- * se trata como un EOF de `d' y se deja de leer al otro, porque lo que
- * mande ya no tiene destino.
+ * se le lee ni se le escribe más, y lo que estaba pendiente para él se
+ * descarta. Lo que ya se leyó de él y sigue en el buffer hacia el otro lado
+ * se entrega igual (p. ej. el final de una respuesta HTTP si el origin
+ * cerró mientras el cliente seguía mandando): se trata como un EOF de `d'.
+ *
+ * Al otro lado se le sigue leyendo, pero descartando (ver copy_read): si se
+ * dejara de leerle, al cerrar quedarían datos suyos sin leer y Linux
+ * cerraría con RST, que puede hacerle perder lo último que se le entregó.
+ * copy_next le pone plazo a esa espera (SOCKS5_LINGER_SECONDS) cuando ya no
+ * queda nada por entregarle.
  */
 static unsigned
-copy_fail(fd_selector s, struct copy *d) {
+copy_fail(struct selector_key *key, struct copy *d) {
     d->duplex = OP_NOOP;
     buffer_reset(d->wb);
     copy_shutdown_if_drained(d->other);
-    return copy_next(s, d);
+    return copy_next(key, d);
 }
 
 /** lee de key->fd hacia su buffer */
@@ -986,9 +1011,9 @@ copy_read(struct selector_key *key) {
         d->duplex &= ~OP_READ;
         copy_shutdown_if_drained(d->other);
     } else if(!io_retry(errno)) {
-        return copy_fail(key->s, d);
+        return copy_fail(key, d);
     }
-    return copy_next(key->s, d);
+    return copy_next(key, d);
 }
 
 /** escribe en key->fd lo que haya en su buffer */
@@ -1003,9 +1028,9 @@ copy_write(struct selector_key *key) {
         buffer_read_adv(d->wb, n);
         copy_shutdown_if_drained(d);
     } else if(!io_retry(errno)) {
-        return copy_fail(key->s, d);
+        return copy_fail(key, d);
     }
-    return copy_next(key->s, d);
+    return copy_next(key, d);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
