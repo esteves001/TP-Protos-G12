@@ -32,6 +32,24 @@ CFLAGS  := -O0 -g $(SANITIZE) $(filter-out -O2,$(CFLAGS))
 LDFLAGS += $(SANITIZE)
 endif
 
+# La marca se evalúa al arrancar make, así que estas combinaciones dejarían
+# objetos con y sin sanitizers mezclados: se rechazan.
+#  - `make clean all` (o `clean test`, ...): compila con el modo viejo y
+#    después de borrar la marca.
+#  - `make debug` sobre objetos de un `make` normal (sin marca).
+ifneq ($(filter clean,$(MAKECMDGOALS)),)
+ifneq ($(filter-out clean,$(MAKECMDGOALS)),)
+$(error `make clean' va solo: corré `make clean' y después `make $(filter-out clean,$(MAKECMDGOALS))')
+endif
+endif
+ifneq ($(filter debug,$(MAKECMDGOALS)),)
+ifeq ($(wildcard $(DEBUG_STAMP)),)
+ifneq ($(wildcard $(OBJ_DIR)/*.o),)
+$(error hay objetos sin sanitizers en $(OBJ_DIR): corré `make clean' antes de `make debug')
+endif
+endif
+endif
+
 SERVER := $(BIN_DIR)/socks5d
 CLIENT := $(BIN_DIR)/client
 
@@ -85,8 +103,11 @@ $(TEST_BIN)/%: $(TEST_DIR)/%.c $(LIB_OBJS) | dirs
 test: $(TEST_BINS)
 	@rc=0; for t in $(TEST_BINS); do echo "== $$t"; $$t || rc=1; done; exit $$rc
 
-debug: all
-	@touch $(DEBUG_STAMP)
+# la marca se escribe ANTES de compilar: si la compilación se corta a
+# mitad, los objetos con ASan que hayan quedado siguen marcados como debug.
+debug:
+	@mkdir -p $(BIN_DIR) && touch $(DEBUG_STAMP)
+	@$(MAKE) --no-print-directory all
 
 clean:
 	rm -rf $(BIN_DIR)
