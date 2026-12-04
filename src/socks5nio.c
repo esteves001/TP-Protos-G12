@@ -519,7 +519,7 @@ hello_process(const struct hello_st* d) {
     unsigned ret = HELLO_WRITE;
 
     // Si no hay método aceptable igual se responde `05 FF' (RFC 1928 §3)
-    // y recién después de enviarlo hello_write pasa a ERROR.
+    // y recién después de enviarlo hello_write pasa a CLOSING.
     if (-1 == hello_marshall(d->wb, d->method)) {
         ret  = ERROR;
     }
