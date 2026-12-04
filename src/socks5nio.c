@@ -961,8 +961,8 @@ copy_start(struct selector_key *key) {
  */
 static unsigned
 copy_fail(fd_selector s, struct copy *d) {
-    d->duplex         = OP_NOOP;
-    d->other->duplex &= ~OP_READ;
+    d->duplex = OP_NOOP;
+    buffer_reset(d->wb);
     copy_shutdown_if_drained(d->other);
     return copy_next(s, d);
 }
@@ -976,7 +976,10 @@ copy_read(struct selector_key *key) {
 
     const ssize_t n = recv(key->fd, ptr, count, 0);
     if(n > 0) {
-        buffer_write_adv(d->rb, n);
+        // si el destino murió (copy_fail) se descarta: no se avanza el buffer
+        if(d->other->duplex & OP_WRITE) {
+            buffer_write_adv(d->rb, n);
+        }
     } else if(n == 0) {
         // EOF: no se lee más de acá. Al otro lado se le hace shutdown
         // cuando termine de recibir lo que quedó en el buffer.
