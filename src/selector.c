@@ -406,7 +406,7 @@ selector_unregister_fd(fd_selector       s,
     // Si esto ocurre durante handle_iteration, los slave_* todavía tienen
     // el resultado del pselect para este número de fd. Si el fd se reusa
     // (socket/accept) en la misma iteración, el nuevo dueño recibiría un
-    // aviso de lectura/escritura que no es suyo. Ver cambios-esqueleto.md.
+    // aviso de lectura/escritura que no es suyo. Ver AGENTS.md §7.
     FD_CLR(fd, &s->slave_r);
     FD_CLR(fd, &s->slave_w);
 
