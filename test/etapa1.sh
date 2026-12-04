@@ -18,7 +18,7 @@
 #   2. descarga del archivo grande: contenido idéntico y RSS del proxy acotado
 #   3. cliente lento (--limit-rate): el proxy no acumula lo que manda el origin
 #   4. puerto cerrado -> REP 05, curl falla, cierre con FIN (no RST) aunque
-#      el cliente haya mandado datos, y el proxy sigue vivo
+#      el cliente haya mandado datos (hasta 256 KB), y el proxy sigue vivo
 #   5. hello + request + HTTP mandados de a un byte (printf + sleep + nc),
 #      con half-close del cliente
 #   6. hello + request + HTTP en una sola escritura (pipelining)
@@ -182,22 +182,30 @@ if [ "$got" = "05000505000100000000""0000" ]; then
 else
     bad "puerto cerrado: esperaba 0500 0505000100000000 0000, llegó '$got'"
 fi
-# el cliente manda datos detrás del request; quedan sin leer cuando el proxy
-# responde REP 05. El cierre tiene que ser FIN (recv -> b''), no RST: con RST
-# algunos stacks descartan el REP antes de que el cliente lo lea.
+# el cliente manda datos detrás del request (20 veces ~1 KB y 5 veces 256 KB,
+# más que lo que entra en los buffers); quedan sin leer cuando el proxy
+# responde REP 05. El cierre tiene que ser FIN (recv -> b''), nunca RST: con
+# RST algunos stacks descartan el REP antes de que el cliente lo lea. Linux
+# no lo descarta, así que el RST se detecta con SO_ERROR.
 rst_out=$(python3 -I - "$PORT" "$closed" <<'EOF'
 import socket, struct, sys, time
 port, closed = int(sys.argv[1]), int(sys.argv[2])
 fin = rst = 0
-for _ in range(20):
+for size in [900] * 20 + [256 * 1024] * 5:
     c = socket.create_connection(("127.0.0.1", port))
     c.sendall(b"\x05\x01\x00"); c.recv(2)
     c.sendall(b"\x05\x01\x00\x01\x7f\x00\x00\x01" + struct.pack("!H", closed))
-    c.sendall(b"GET / HTTP/1.0\r\n\r\n" * 50)
+    c.sendall(b"x" * size)
     time.sleep(0.05)
     try:
         rep = c.recv(10)
-        if len(rep) >= 2 and rep[1] == 5 and c.recv(100) == b"":
+        ok = len(rep) >= 2 and rep[1] == 5 and c.recv(100) == b""
+        # Linux entrega lo que ya estaba en cola aunque después llegue un
+        # RST: se mira SO_ERROR para saber si el proxy cerró con RST.
+        time.sleep(0.1)
+        if c.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) != 0:
+            rst += 1
+        elif ok:
             fin += 1
     except ConnectionResetError:
         rst += 1
@@ -205,10 +213,10 @@ for _ in range(20):
 print(f"{fin} {rst}")
 EOF
 )
-if [ "$rst_out" = "20 0" ]; then
-    ok "REP 05 con datos pendientes del cliente: cierra con FIN, sin RST (20/20)"
+if [ "$rst_out" = "25 0" ]; then
+    ok "REP 05 con datos pendientes del cliente (hasta 256 KB): cierra con FIN, sin RST (25/25)"
 else
-    bad "REP 05 con datos pendientes: FIN/RST = $rst_out (esperaba 20 0)"
+    bad "REP 05 con datos pendientes: FIN/RST = $rst_out (esperaba 25 0)"
 fi
 if proxy_alive && [ "$(curl -sS -m 10 $SOCKS "$ORIGIN/index.txt")" = "hola-mundo" ]; then
     ok "el proxy sigue atendiendo después del REP 05"
