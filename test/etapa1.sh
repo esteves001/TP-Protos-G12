@@ -26,7 +26,8 @@
 #   8. NCONC curl simultáneos
 #   9. http://1.1.1.1 por el proxy, si hay salida a internet
 #  10. el origin cierra con RST mientras el cliente sigue mandando: el
-#      cliente recibe la respuesta entera y un cierre limpio
+#      cliente recibe la respuesta entera y un cierre limpio; si después no
+#      cierra, el proxy lo suelta por plazo
 #  11. clientes que se van (RST) mientras se conecta a una IP que no
 #      responde: el proxy libera sus fds enseguida
 #  12. SIGTERM -> el proxy termina con 0 (bajo valgrind: sin errores ni leaks)
@@ -293,9 +294,13 @@ fi
 # con datos del cliente sin leer (-> RST al proxy) mientras el cliente sigue
 # mandando. El cliente lee tarde, así que parte de la respuesta todavía está
 # en el proxy cuando falla el send al origin: no se tiene que perder.
-got=$(timeout 60 python3 -I - "$PORT" <<'EOF'
-import socket, struct, sys, threading, time, fcntl, termios
-port, RESP = int(sys.argv[1]), 8 * 1024 * 1024
+# Después el cliente no cierra: el proxy lo tiene que soltar por plazo
+# (SOCKS5_LINGER_SECONDS = 5, revisado cada 1 s).
+got=$(timeout 60 python3 -I - "$PORT" "$proxy_pid" <<'EOF'
+import os, socket, struct, sys, threading, time, fcntl, termios
+port, pid, RESP = int(sys.argv[1]), int(sys.argv[2]), 8 * 1024 * 1024
+nfds = lambda: len(os.listdir(f"/proc/{pid}/fd"))
+base = nfds()
 srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(1)
 oport = srv.getsockname()[1]
 def origin():
@@ -312,13 +317,15 @@ cl.sendall(b"\x05\x01\x00\x01\x7f\x00\x00\x01" + struct.pack("!H", oport))
 rep = b""
 while len(rep) < 10:
     rep += cl.recv(10 - len(rep))
+pump_err = []
 def pump():
     try:
         for _ in range(400):
             cl.sendall(b"y" * 65536); time.sleep(0.002)
-    except OSError:
-        pass
-threading.Thread(target=pump, daemon=True).start()
+    except OSError as e:
+        pump_err.append(e.strerror)       # p. ej. el RST le llega a este hilo
+pumper = threading.Thread(target=pump, daemon=True)
+pumper.start()
 time.sleep(1.0)
 got, err = 0, ""
 try:
@@ -329,13 +336,23 @@ try:
         got += len(d)
 except OSError as e:
     err = f" ({e.strerror})"
-print(f"{got}/{RESP}{err}")
+pumper.join(timeout=5)                    # ¿el proxy cerró con RST? (ver caso 4)
+if not err and pump_err:
+    err = f" (al mandar: {pump_err[0]})"
+elif not err and cl.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) != 0:
+    err = " (RST)"
+t0 = time.time()                          # cl sigue abierto: el proxy espera su EOF
+while nfds() > base and time.time() - t0 < 10:
+    time.sleep(0.2)
+freed = "liberado" if nfds() <= base else "retenido"
+print(f"{got}/{RESP}{err} {freed} {time.time() - t0:.0f}")
 EOF
 )
-if [ "$got" = "8388608/8388608" ]; then
-    ok "origin cierra con RST: el cliente recibe los 8 MB enteros y cierre limpio"
+set -- $got
+if [ "${1:-}" = "8388608/8388608" ] && [ "${2:-}" = liberado ]; then
+    ok "origin cierra con RST: el cliente recibe los 8 MB enteros, y sin su EOF el proxy lo suelta a los ${3}s"
 else
-    bad "origin cierra con RST: el cliente recibió $got"
+    bad "origin cierra con RST: '$got' (esperaba 8388608/8388608 liberado)"
 fi
 
 # ---------------------------------------------------------------- 11. cliente se va
