@@ -103,11 +103,18 @@ $(TEST_BIN)/%: $(TEST_DIR)/%.c $(LIB_OBJS) | dirs
 test: $(TEST_BINS)
 	@rc=0; for t in $(TEST_BINS); do echo "== $$t"; $$t || rc=1; done; exit $$rc
 
-# la marca se escribe ANTES de compilar: si la compilación se corta a
-# mitad, los objetos con ASan que hayan quedado siguen marcados como debug.
-debug:
-	@mkdir -p $(BIN_DIR) && touch $(DEBUG_STAMP)
-	@$(MAKE) --no-print-directory all
+# La marca se escribe ANTES de compilar cualquier objeto (prerrequisito
+# order-only): si la compilación se corta a mitad, los objetos con ASan que
+# hayan quedado siguen marcados como debug. Sin make recursivo, así
+# `make -j debug test` no compila el mismo .o desde dos procesos.
+ifneq ($(filter debug,$(MAKECMDGOALS)),)
+$(SRV_OBJS) $(CLI_OBJS) $(TEST_BINS): | $(DEBUG_STAMP)
+endif
+
+$(DEBUG_STAMP):
+	@mkdir -p $(BIN_DIR) && touch $@
+
+debug: all
 
 clean:
 	rm -rf $(BIN_DIR)
