@@ -643,7 +643,14 @@ request_read(struct selector_key *key) {
 // CONNECTING
 ////////////////////////////////////////////////////////////////////////////////
 
-/** origin_fd quedó escribible: el connect terminó, bien o mal */
+/**
+ * origin_fd quedó escribible: el connect terminó, bien o mal.
+ *
+ * SO_ERROR == 0 no alcanza para dar el connect por exitoso: también vale 0
+ * mientras el connect sigue en curso. Si el aviso fue espurio (no debería
+ * pasar desde que selector_unregister_fd limpia los slave_*, pero no cuesta
+ * nada verificarlo) getpeername da ENOTCONN y se sigue esperando.
+ */
 static unsigned
 connecting_write(struct selector_key *key) {
     struct connecting *d = &ATTACHMENT(key)->orig.conn;
@@ -652,6 +659,16 @@ connecting_write(struct selector_key *key) {
     socklen_t len = sizeof(err);
     if(-1 == getsockopt(key->fd, SOL_SOCKET, SO_ERROR, &err, &len)) {
         err = errno;
+    }
+    if(0 == err) {
+        struct sockaddr_storage peer;
+        socklen_t               peer_len = sizeof(peer);
+        if(-1 == getpeername(key->fd, (struct sockaddr *) &peer, &peer_len)) {
+            if(ENOTCONN == errno) {
+                return CONNECTING;  // sigue en curso: esperar otro OP_WRITE
+            }
+            err = errno;
+        }
     }
     // origin_fd no tiene nada que hacer hasta COPY. Si el connect falló
     // queda registrado sin intereses y lo cierra socksv5_done.
