@@ -224,6 +224,8 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
 - Errores de `selector_*` se verifican siempre (`SELECTOR_SUCCESS`). Un fd nunca se cierra sin desregistrarlo
   antes (`selector_unregister_fd`), o `pselect` falla con `EBADF`.
 - No hardcodear tamaños de buffer ni timeouts: salen de la configuración en runtime, leídos al crear cada conexión.
+  Excepción temporal hasta la etapa 5 (todavía no existe la configuración en runtime): `SOCKS5_BUFFER_SIZE` y
+  `SOCKS5_LINGER_SECONDS` en `socks5nio.c`, marcados con `TODO(etapa-5)`.
 - Logs de acceso a `stdout`, una línea por conexión: `fecha ISO 8601, usuario, ip:puerto cliente, destino tal
   como lo pidió (FQDN o IP), puerto, REP`. Mensajes de diagnóstico a `stderr`.
 - Commits chicos y frecuentes, en español o inglés pero consistente, con el nombre real del autor. La cátedra
