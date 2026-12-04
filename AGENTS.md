@@ -112,9 +112,10 @@ El desarrollo se hace por SSH remoto sobre la VM; macOS no es target (faltan `MS
 
 - `make test` necesita libcheck (`check` + `pkg-config`); sin eso el link falla.
 - `make debug` requiere `make clean` antes: los `.o` de `make` no llevan ASan/UBSan y se mezclarían
-  (el Makefile lo rechaza con un error). Escribe la marca `bin/.debug` antes de compilar, así que
-  `make test` (y `make`) posteriores siguen con sanitizers hasta `make clean`. `make clean` va solo
-  (`make clean all` se rechaza). Flujo: `make clean && make debug && make test`.
+  (el Makefile lo rechaza con un error). Escribe la marca `bin/.debug` antes de compilar cualquier objeto,
+  así que `make test` (y `make`) posteriores siguen con sanitizers hasta `make clean`. `make clean` va solo
+  (`make clean all` se rechaza). Sin make recursivo: `make -j debug test` es seguro.
+  Flujo: `make clean && make debug && make test`.
 - El `ulimit -n` de la VM es **524288**. El stress test tiene que dejar registrado con qué límite se corrió,
   y probarse también con `ulimit -n 1024` y `ulimit -n 4096` (el techo de `FD_SETSIZE` es 1024, ver §7).
 
