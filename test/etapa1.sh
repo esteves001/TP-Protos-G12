@@ -17,14 +17,19 @@
 #   1. curl --socks5 contra el origin local
 #   2. descarga del archivo grande: contenido idéntico y RSS del proxy acotado
 #   3. cliente lento (--limit-rate): el proxy no acumula lo que manda el origin
-#   4. puerto cerrado -> REP 05, curl falla, el proxy sigue vivo
+#   4. puerto cerrado -> REP 05, curl falla, cierre con FIN (no RST) aunque
+#      el cliente haya mandado datos, y el proxy sigue vivo
 #   5. hello + request + HTTP mandados de a un byte (printf + sleep + nc),
 #      con half-close del cliente
 #   6. hello + request + HTTP en una sola escritura (pipelining)
 #   7. CMD BIND -> REP 07, ATYP FQDN -> REP 08 (hasta la etapa 2)
 #   8. NCONC curl simultáneos
 #   9. http://1.1.1.1 por el proxy, si hay salida a internet
-#  10. SIGTERM -> el proxy termina con 0 (bajo valgrind: sin errores ni leaks)
+#  10. el origin cierra con RST mientras el cliente sigue mandando: el
+#      cliente recibe la respuesta entera y un cierre limpio
+#  11. clientes que se van (RST) mientras se conecta a una IP que no
+#      responde: el proxy libera sus fds enseguida
+#  12. SIGTERM -> el proxy termina con 0 (bajo valgrind: sin errores ni leaks)
 set -u
 
 BIN=${1:-bin/socks5d}
@@ -177,6 +182,34 @@ if [ "$got" = "05000505000100000000""0000" ]; then
 else
     bad "puerto cerrado: esperaba 0500 0505000100000000 0000, llegó '$got'"
 fi
+# el cliente manda datos detrás del request; quedan sin leer cuando el proxy
+# responde REP 05. El cierre tiene que ser FIN (recv -> b''), no RST: con RST
+# algunos stacks descartan el REP antes de que el cliente lo lea.
+rst_out=$(python3 -I - "$PORT" "$closed" <<'EOF'
+import socket, struct, sys, time
+port, closed = int(sys.argv[1]), int(sys.argv[2])
+fin = rst = 0
+for _ in range(20):
+    c = socket.create_connection(("127.0.0.1", port))
+    c.sendall(b"\x05\x01\x00"); c.recv(2)
+    c.sendall(b"\x05\x01\x00\x01\x7f\x00\x00\x01" + struct.pack("!H", closed))
+    c.sendall(b"GET / HTTP/1.0\r\n\r\n" * 50)
+    time.sleep(0.05)
+    try:
+        rep = c.recv(10)
+        if len(rep) >= 2 and rep[1] == 5 and c.recv(100) == b"":
+            fin += 1
+    except ConnectionResetError:
+        rst += 1
+    c.close()
+print(f"{fin} {rst}")
+EOF
+)
+if [ "$rst_out" = "20 0" ]; then
+    ok "REP 05 con datos pendientes del cliente: cierra con FIN, sin RST (20/20)"
+else
+    bad "REP 05 con datos pendientes: FIN/RST = $rst_out (esperaba 20 0)"
+fi
 if proxy_alive && [ "$(curl -sS -m 10 $SOCKS "$ORIGIN/index.txt")" = "hola-mundo" ]; then
     ok "el proxy sigue atendiendo después del REP 05"
 else
@@ -247,7 +280,90 @@ else
     echo "skip curl --socks5 http://1.1.1.1 (sin salida a internet)"
 fi
 
-# ---------------------------------------------------------------- 10. SIGTERM
+# ---------------------------------------------------------------- 10. origin RST
+# El origin manda la respuesta, espera que salga toda de su cola y cierra
+# con datos del cliente sin leer (-> RST al proxy) mientras el cliente sigue
+# mandando. El cliente lee tarde, así que parte de la respuesta todavía está
+# en el proxy cuando falla el send al origin: no se tiene que perder.
+got=$(timeout 60 python3 -I - "$PORT" <<'EOF'
+import socket, struct, sys, threading, time, fcntl, termios
+port, RESP = int(sys.argv[1]), 8 * 1024 * 1024
+srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(1)
+oport = srv.getsockname()[1]
+def origin():
+    c, _ = srv.accept()
+    c.recv(1000)
+    c.sendall(b"x" * RESP)
+    while fcntl.ioctl(c, termios.TIOCOUTQ, b"\0\0\0\0") != b"\0\0\0\0":
+        time.sleep(0.01)
+    c.close()
+threading.Thread(target=origin, daemon=True).start()
+cl = socket.create_connection(("127.0.0.1", port))
+cl.sendall(b"\x05\x01\x00"); cl.recv(2)
+cl.sendall(b"\x05\x01\x00\x01\x7f\x00\x00\x01" + struct.pack("!H", oport))
+rep = b""
+while len(rep) < 10:
+    rep += cl.recv(10 - len(rep))
+def pump():
+    try:
+        for _ in range(400):
+            cl.sendall(b"y" * 65536); time.sleep(0.002)
+    except OSError:
+        pass
+threading.Thread(target=pump, daemon=True).start()
+time.sleep(1.0)
+got, err = 0, ""
+try:
+    while True:
+        d = cl.recv(1 << 16)
+        if not d:
+            break
+        got += len(d)
+except OSError as e:
+    err = f" ({e.strerror})"
+print(f"{got}/{RESP}{err}")
+EOF
+)
+if [ "$got" = "8388608/8388608" ]; then
+    ok "origin cierra con RST: el cliente recibe los 8 MB enteros y cierre limpio"
+else
+    bad "origin cierra con RST: el cliente recibió $got"
+fi
+
+# ---------------------------------------------------------------- 11. cliente se va
+# 10 clientes piden una IP que no responde y se van con RST. Sin leer al
+# cliente durante CONNECTING, el proxy retenía los fds hasta que el kernel
+# abandonaba el connect (~2 min).
+fds=$(timeout 30 python3 -I - "$PORT" "$proxy_pid" <<'EOF'
+import os, socket, struct, sys, time
+port, pid = int(sys.argv[1]), int(sys.argv[2])
+nfds = lambda: len(os.listdir(f"/proc/{pid}/fd"))
+base, cs = nfds(), []
+for _ in range(10):
+    c = socket.create_connection(("127.0.0.1", port))
+    c.sendall(b"\x05\x01\x00"); c.recv(2)
+    c.sendall(b"\x05\x01\x00\x01" + socket.inet_aton("10.255.255.1")
+              + struct.pack("!H", 80))
+    cs.append(c)
+time.sleep(0.5)
+for c in cs:
+    c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    c.close()
+for _ in range(40):
+    if nfds() <= base:
+        break
+    time.sleep(0.1)
+print(base, nfds())
+EOF
+)
+set -- $fds
+if [ "${1:-x}" = "${2:-y}" ]; then
+    ok "clientes que se van durante el connect: fds liberados ($1 -> $2)"
+else
+    bad "clientes que se van durante el connect: fds antes/después = '$fds'"
+fi
+
+# ---------------------------------------------------------------- 12. SIGTERM
 proxy_alive || bad "el proxy murió durante las pruebas"
 kill -TERM "$proxy_pid"
 wait "$proxy_pid"; rc=$?
