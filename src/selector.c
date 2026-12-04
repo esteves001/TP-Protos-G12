@@ -403,6 +403,13 @@ selector_unregister_fd(fd_selector       s,
     item->interest = OP_NOOP;
     items_update_fdset_for_fd(s, item);
 
+    // Si esto ocurre durante handle_iteration, los slave_* todavía tienen
+    // el resultado del pselect para este número de fd. Si el fd se reusa
+    // (socket/accept) en la misma iteración, el nuevo dueño recibiría un
+    // aviso de lectura/escritura que no es suyo. Ver cambios-esqueleto.md.
+    FD_CLR(fd, &s->slave_r);
+    FD_CLR(fd, &s->slave_w);
+
     memset(item, 0x00, sizeof(*item));
     item_init(item);
     s->max_fd = items_max_fd(s);
