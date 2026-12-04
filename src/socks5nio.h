@@ -19,6 +19,14 @@ void
 socksv5_passive_accept(struct selector_key *key);
 
 /**
+ * Cierra las conexiones cuyo plazo venció (p. ej. un cliente que recibió un
+ * reply de error y no cierra su lado). Llamar después de cada
+ * selector_select: revisa como mucho una vez por segundo.
+ */
+void
+socksv5_sweep(fd_selector selector);
+
+/**
  * Libera el pool de `struct socks5' reusables. Llamar al terminar el
  * programa (después de destruir el selector).
  */

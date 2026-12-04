@@ -266,6 +266,15 @@ struct socks5 {
     /** cantidad de referencias a este objeto. si es uno se debe destruir */
     unsigned references;
 
+    /**
+     * plazo (segundos de CLOCK_MONOTONIC) en el que socksv5_sweep cierra la
+     * conexión aunque el peer no haya terminado. 0 = sin plazo.
+     */
+    time_t deadline;
+
+    /** lista de conexiones vivas, la recorre socksv5_sweep */
+    struct socks5 *active_prev, *active_next;
+
     /** siguiente en el pool */
     struct socks5 *next;
 };
@@ -277,6 +286,45 @@ struct socks5 {
 static const unsigned  max_pool  = 50;
 static unsigned        pool_size = 0;
 static struct socks5  *pool      = 0;
+
+/**
+ * Conexiones vivas (desde socks5_new hasta que se suelta la última
+ * referencia). Solo se toca desde el thread del selector.
+ */
+static struct socks5  *active    = 0;
+
+static void
+active_add(struct socks5 *s) {
+    s->active_prev = NULL;
+    s->active_next = active;
+    if(active != NULL) {
+        active->active_prev = s;
+    }
+    active = s;
+}
+
+static void
+active_remove(struct socks5 *s) {
+    if(s->active_prev != NULL) {
+        s->active_prev->active_next = s->active_next;
+    } else {
+        active = s->active_next;
+    }
+    if(s->active_next != NULL) {
+        s->active_next->active_prev = s->active_prev;
+    }
+    s->active_prev = s->active_next = NULL;
+}
+
+/** segundos de un reloj que no salta con cambios de hora */
+static time_t
+now_seconds(void) {
+    struct timespec ts;
+    if(-1 == clock_gettime(CLOCK_MONOTONIC, &ts)) {
+        return time(NULL);      // no pasa en Linux; mejor esto que basura
+    }
+    return ts.tv_sec;
+}
 
 /** declaración forward: definida después de client_statbl */
 static struct socks5 *
@@ -303,6 +351,7 @@ socks5_destroy(struct socks5 *s) {
         // nada para hacer
     } else if(s->references == 1) {
         if(s != NULL) {
+            active_remove(s);
             if(pool_size < max_pool) {
                 if(s->origin_resolution != NULL) {
                     freeaddrinfo(s->origin_resolution);
@@ -1072,6 +1121,7 @@ socks5_new(int client_fd) {
     buffer_init(&ret->write_buffer, N(ret->raw_buff_b), ret->raw_buff_b);
 
     ret->references = 1;
+    active_add(ret);
 finally:
     return ret;
 }
@@ -1129,6 +1179,32 @@ socksv5_done(struct selector_key* key) {
                 abort();
             }
             close(fds[i]);
+        }
+    }
+}
+
+void
+socksv5_sweep(fd_selector selector) {
+    // los plazos tienen resolución de segundos: con revisar una vez por
+    // segundo alcanza, aunque el selector vuelva muchas veces por segundo
+    static time_t last = 0;
+    const time_t  now  = now_seconds();
+    if(now == last) {
+        return;
+    }
+    last = now;
+
+    struct socks5 *s, *next;
+    for(s = active; s != NULL; s = next) {
+        // socksv5_done saca a `s' de la lista (y puede devolverlo al pool)
+        next = s->active_next;
+        if(0 != s->deadline && now >= s->deadline) {
+            struct selector_key key = {
+                .s    = selector,
+                .fd   = s->client_fd,
+                .data = s,
+            };
+            socksv5_done(&key);
         }
     }
 }
