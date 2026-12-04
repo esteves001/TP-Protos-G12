@@ -81,11 +81,14 @@ enum socks_v5state {
      *
      * Intereses:
      *     - OP_WRITE sobre origin_fd
-     *     - OP_NOOP  sobre client_fd
+     *     - OP_READ  sobre client_fd mientras haya lugar en c2o y no haya
+     *                dado EOF: así se detecta un cliente que se cae (error
+     *                de recv) y lo que mande por adelantado queda en c2o
+     *                en vez de quedar sin leer en el kernel.
      *
      * Transiciones:
      *   - REQUEST_WRITE con REP 00 (BND = getsockname) o el REP del errno
-     *   - ERROR         ante cualquier error del selector
+     *   - ERROR         ante error de IO del cliente o del selector
      */
     CONNECTING,
 
@@ -229,6 +232,12 @@ struct socks5 {
     int                           origin_fd;
     struct sockaddr_storage       origin_addr;
     socklen_t                     origin_addr_len;
+    /**
+     * el cliente dio EOF antes de COPY (p. ej. mandó request + datos y
+     * cerró su lado mientras se conectaba). COPY arranca con esa dirección
+     * ya cerrada.
+     */
+    bool                          client_eof;
     // TODO(etapa-2): origin_domain y el addrinfo actual
     // (origin_resolution_current) para iterar.
 
@@ -539,6 +548,16 @@ request_reply_error(struct selector_key *key, const enum socks5_rep rep) {
 }
 
 /**
+ * interés de client_fd durante CONNECTING: leer mientras haya lugar en c2o
+ * y el cliente no haya dado EOF.
+ */
+static fd_interest
+connecting_client_interest(struct socks5 *s) {
+    return (!s->client_eof && buffer_can_write(&s->read_buffer))
+           ? OP_READ : OP_NOOP;
+}
+
+/**
  * crea el socket al origin y arranca el connect no bloqueante. Si queda en
  * curso registra origin_fd con OP_WRITE y pasa a CONNECTING; si falla de
  * entrada responde con el REP del errno.
@@ -577,8 +596,9 @@ request_connect(struct selector_key *key) {
         .origin_fd = &s->origin_fd,
         .status    = &s->client.request.status,
     };
-    // el cliente no tiene nada que hacer hasta que tengamos el reply
-    if(SELECTOR_SUCCESS != selector_set_interest_key(key, OP_NOOP)) {
+    // mientras se conecta se sigue leyendo al cliente (ver CONNECTING)
+    if(SELECTOR_SUCCESS != selector_set_interest_key(key,
+                                            connecting_client_interest(s))) {
         return ERROR;
     }
     return CONNECTING;
@@ -725,6 +745,34 @@ connecting_write(struct selector_key *key) {
                          SOCKS5_REP_SUCCEEDED, bnd_ptr);
 }
 
+/**
+ * client_fd legible mientras se conecta. Lo que llegue va a c2o (se
+ * reenvía en COPY). EOF no es error: el cliente puede haber mandado todo y
+ * cerrado su lado (half-close); se recuerda para COPY. Un error de recv
+ * (p. ej. ECONNRESET) sí: el cliente se fue y no tiene sentido seguir.
+ */
+static unsigned
+connecting_read(struct selector_key *key) {
+    struct socks5 *s   = ATTACHMENT(key);
+    buffer        *c2o = &s->read_buffer;
+    size_t   count;
+    uint8_t *ptr = buffer_write_ptr(c2o, &count);
+
+    const ssize_t n = recv(key->fd, ptr, count, 0);
+    if(n > 0) {
+        buffer_write_adv(c2o, n);
+    } else if(n == 0) {
+        s->client_eof = true;
+    } else if(!io_retry(errno)) {
+        return ERROR;
+    }
+    if(SELECTOR_SUCCESS != selector_set_interest_key(key,
+                                            connecting_client_interest(s))) {
+        return ERROR;
+    }
+    return CONNECTING;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 // REQUEST_WRITE
 ////////////////////////////////////////////////////////////////////////////////
@@ -837,6 +885,12 @@ copy_start(struct selector_key *key) {
         .duplex = OP_READ | OP_WRITE,
         .other  = c,
     };
+    if(s->client_eof) {
+        // el cliente cerró su lado mientras se conectaba: no se le lee más
+        // y al origin se le hace shutdown apenas reciba lo que quedó en c2o
+        c->duplex &= ~OP_READ;
+        copy_shutdown_if_drained(o);
+    }
     return copy_next(key->s, c);
 }
 
@@ -945,6 +999,7 @@ static const struct state_definition client_statbl[] = {
         .on_read_ready    = request_read,
     },{
         .state            = CONNECTING,
+        .on_read_ready    = connecting_read,
         .on_write_ready   = connecting_write,
     },{
         .state            = REQUEST_WRITE,
