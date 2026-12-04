@@ -51,6 +51,7 @@ enum socks_v5state {
      * Transiciones:
      *   - HELLO_WRITE  mientras queden bytes por enviar
      *   - REQUEST_READ cuando se enviaron todos los bytes
+     *   - CLOSING      si se respondió `05 FF' (ningún método aceptable)
      *   - ERROR        ante cualquier error (IO/parseo)
      */
     HELLO_WRITE,
@@ -98,7 +99,8 @@ enum socks_v5state {
      * Transiciones:
      *   - REQUEST_WRITE mientras queden bytes por enviar
      *   - COPY          si se envió todo y REP = 00
-     *   - ERROR         si se envió todo y REP != 00, o ante error de IO
+     *   - CLOSING       si se envió todo y REP != 00
+     *   - ERROR         ante error de IO
      */
     REQUEST_WRITE,
 
@@ -116,6 +118,27 @@ enum socks_v5state {
      *   - ERROR ante cualquier error de IO
      */
     COPY,
+
+    /**
+     * cierre prolijo después de una respuesta de error (`05 FF' del hello o
+     * REP != 00). Ya se hizo shutdown(SHUT_WR) del client_fd: el cliente
+     * recibió el reply seguido de FIN. Se espera su EOF descartando lo que
+     * mande, para que el close() no genere un RST que le haga perder el
+     * reply.
+     *
+     * Intereses:
+     *     - OP_READ sobre client_fd
+     *     - OP_NOOP sobre origin_fd (si existe)
+     *
+     * Transiciones:
+     *   - CLOSING mientras el cliente siga mandando (hasta CLOSING_MAX_READS)
+     *   - DONE    cuando el cliente cierra (EOF)
+     *   - ERROR   ante error de IO o si superó CLOSING_MAX_READS
+     *
+     * TODO(etapa-6): con timers, cortar a los pocos segundos aunque el
+     * cliente no cierre (RFC 1928 §6: no más de 10 s después del reply).
+     */
+    CLOSING,
 
     // estados terminales
     DONE,
@@ -176,6 +199,12 @@ struct copy {
     struct copy           *other;
 };
 
+/** usado por CLOSING (client_fd) */
+struct closing_st {
+    /** cantidad de recv descartados esperando el EOF del cliente */
+    unsigned               reads;
+};
+
 /** tamaño de los buffers de cada conexión */
 // TODO(etapa-5): leer de la configuración en runtime al crear la conexión.
 #define SOCKS5_BUFFER_SIZE 4096
@@ -211,6 +240,7 @@ struct socks5 {
         struct hello_st           hello;
         struct request_st         request;
         struct copy               copy;
+        struct closing_st         closing;
     } client;
     /** estados para el origin_fd */
     union {
@@ -440,6 +470,9 @@ hello_read_close(const unsigned state, struct selector_key *key) {
 static unsigned
 request_start(struct selector_key *key);
 
+static unsigned
+closing_start(struct selector_key *key);
+
 /** escribe la respuesta del `hello' al cliente */
 static unsigned
 hello_write(struct selector_key *key) {
@@ -459,7 +492,8 @@ hello_write(struct selector_key *key) {
         buffer_read_adv(d->wb, n);
         if(!buffer_can_read(d->wb)) {
             if(SOCKS_HELLO_NO_ACCEPTABLE_METHODS == d->method) {
-                ret = ERROR;
+                // closing_start pisa client.hello (union): `d' ya no vale.
+                ret = closing_start(key);
             } else {
                 // TODO(etapa-3): AUTH_READ si el método elegido es USERPASS.
                 // request_start pisa client.hello (union): `d' ya no vale.
@@ -714,7 +748,9 @@ request_write(struct selector_key *key) {
         return REQUEST_WRITE;
     }
     if(SOCKS5_REP_SUCCEEDED != d->status) {
-        return ERROR;           // ya se avisó al cliente: cerrar
+        // ya se avisó al cliente: cerrar sin pisar el reply con un RST.
+        // closing_start pisa client.request (union): `d' ya no vale.
+        return closing_start(key);
     }
     // copy_start pisa client.request (union): `d' ya no vale.
     return copy_start(key);
@@ -842,6 +878,57 @@ copy_write(struct selector_key *key) {
     return copy_next(key->s, d);
 }
 
+////////////////////////////////////////////////////////////////////////////////
+// CLOSING
+////////////////////////////////////////////////////////////////////////////////
+
+/** máximo de recv descartados en CLOSING antes de cerrar igual */
+#define CLOSING_MAX_READS 16
+
+/**
+ * entrada a CLOSING, después de enviar una respuesta de error.
+ *
+ * Si se hiciera close() con datos del cliente sin leer en el socket, Linux
+ * mandaría RST en vez de FIN, y hay stacks que ante un RST descartan lo que
+ * tenían sin leer: el cliente vería "connection reset" en vez del reply.
+ * Por eso se hace shutdown(SHUT_WR) (el FIN sale justo detrás del reply) y
+ * se espera el EOF del cliente leyendo solo cuando el selector avisa.
+ */
+static unsigned
+closing_start(struct selector_key *key) {
+    struct socks5 *s = ATTACHMENT(key);
+
+    if(-1 == shutdown(s->client_fd, SHUT_WR)) {
+        return ERROR;           // el cliente ya no está: nada que cuidar
+    }
+    s->client.closing.reads = 0;
+    if(SELECTOR_SUCCESS != selector_set_interest(key->s, s->client_fd,
+                                                 OP_READ)) {
+        return ERROR;
+    }
+    return CLOSING;
+}
+
+/** descarta lo que mande el cliente hasta su EOF */
+static unsigned
+closing_read(struct selector_key *key) {
+    struct socks5 *s     = ATTACHMENT(key);
+    buffer        *trash = &s->read_buffer;   // ya no se usa: descarte
+    size_t   count;
+
+    buffer_reset(trash);
+    uint8_t *ptr = buffer_write_ptr(trash, &count);
+    const ssize_t n = recv(key->fd, ptr, count, 0);
+    if(n == 0) {
+        return DONE;            // el cliente cerró: close() sin RST
+    }
+    if(n < 0) {
+        return io_retry(errno) ? CLOSING : ERROR;
+    }
+    // un cliente que no para de mandar no nos retiene
+    return ++s->client.closing.reads >= CLOSING_MAX_READS ? ERROR : CLOSING;
+}
+
 /** definición de handlers para cada estado */
 static const struct state_definition client_statbl[] = {
     {
@@ -867,6 +954,10 @@ static const struct state_definition client_statbl[] = {
         .state            = COPY,
         .on_read_ready    = copy_read,
         .on_write_ready   = copy_write,
+    },{
+        // sin on_arrival: se entra por closing_start (ver ahí por qué)
+        .state            = CLOSING,
+        .on_read_ready    = closing_read,
     },{
         .state            = DONE,
     },{
