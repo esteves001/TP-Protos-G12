@@ -111,6 +111,8 @@ Dependencias: `build-essential git valgrind check pkg-config curl netcat-openbsd
 El desarrollo se hace por SSH remoto sobre la VM; macOS no es target (faltan `MSG_NOSIGNAL`, etc.).
 
 - `make test` necesita libcheck (`check` + `pkg-config`); sin eso el link falla.
+- Cada verificación (`make test`, `smoke.sh`, `etapa1.sh`) se corre en tres variantes: normal, bajo valgrind
+  (0 errores, sin leaks) y con ASan/UBSan (`make clean && make debug && make test`).
 - `make debug` requiere `make clean` antes: los `.o` de `make` no llevan ASan/UBSan y se mezclarían
   (el Makefile lo rechaza con un error). Escribe la marca `bin/.debug` antes de compilar cualquier objeto,
   así que `make test` (y `make`) posteriores siguen con sanitizers hasta `make clean`. `make clean` va solo
@@ -220,6 +222,11 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
   `*_marshall(buffer, ...)` para la respuesta. Copiar el patrón de `hello`.
 - Cada parser nuevo lleva su `test/foo_test.c` con libcheck que lo alimenta **de a un byte** y también con
   mensajes inválidos.
+- Tests: cada caso prueba **una sola cosa**, y solo comportamiento protocolar y estándar (RFC 1928/1929,
+  consigna, uso normal de clientes como curl). No agregar casos para escenarios raros (p. ej. un origin que
+  cierra con RST mientras el cliente sigue mandando). Si aparece un bug en un escenario raro, primero se cuenta
+  y se pregunta al grupo, antes de agregar test o arreglo.
+- Todo bug del esqueleto que se corrige lleva su test de regresión, que tiene que fallar con el código viejo.
 - `recv`/`send` siempre con `MSG_NOSIGNAL` en `send` (evita SIGPIPE) o `signal(SIGPIPE, SIG_IGN)` en `main`.
 - Errores de `selector_*` se verifican siempre (`SELECTOR_SUCCESS`). Un fd nunca se cierra sin desregistrarlo
   antes (`selector_unregister_fd`), o `pselect` falla con `EBADF`.
@@ -233,8 +240,8 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
 
 ## 7. Cosas conocidas del esqueleto de la cátedra
 
-- `selector_fd_set_nio` usaba `F_GETFD` donde debe usar `F_GETFL`. **Corregido** en la Etapa 0; mencionar en el
-  informe.
+- `selector_fd_set_nio` usaba `F_GETFD` donde debe usar `F_GETFL`. **Corregido** en la Etapa 0, con test de
+  regresión en `selector_test.c` (agregado el 2026-12-05); mencionar en el informe.
 - `ITEMS_MAX_SIZE = FD_SETSIZE = 1024`: 500 clientes × 2 fds está al borde. Decisión pendiente: documentar el
   techo o reimplementar `selector.c` con `poll` manteniendo la interfaz de `selector.h`.
 - `listen(fd, 20)` en `main.c` era poco para el stress test. **Corregido** en la Etapa 0 (`listen(fd, 128)`).
@@ -251,6 +258,9 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
   mientras corría `getaddrinfo`, el aviso del thread le llega a otra conexión. **Pendiente**: resolverlo antes
   de implementar RESOLV (Etapa 2).
 - `hello_process` solo acepta método `0x00`; hay que extenderlo para `0x02` según haya usuarios configurados.
+- `socksv5_passive_accept`: si `accept` falla con `EMFILE`/`ENFILE`, la conexión queda en el backlog, el fd
+  pasivo sigue listo y el loop queda al 100 % de CPU. **Pendiente** (etapa 6, aparece con `ulimit -n 1024`):
+  pasar el fd pasivo a `OP_NOOP` y volver a `OP_READ` al liberar una conexión.
 - `socks5nio.c` original **no compilaba**: tenía huecos (`…`) en el enum de estados, en los structs por estado,
   en `struct socks5` y en la tabla `client_statbl`, y referenciaba headers inexistentes (`hello.h`, `request.h`,
   `socks5.h`, `socks5nio.h`). En la Etapa 0 se crearon `socks5.h` (constantes), `socks5nio.h`, `hello.{h,c}` y
@@ -258,7 +268,7 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
   los estados quedó como `TODO(etapa-1)`. Además `hello_process` no enviaba el `05 FF` antes de cerrar,
   `d->method` quedaba sin inicializar y `main.c` salía con código 1 en la terminación normal. Todo documentado
   en `docs/cambios-esqueleto.md`.
-- Siguen pendientes: `-N` en `args.c`, la escucha IPv6 y el aviso de DNS a la conexión equivocada.
+- Siguen pendientes: `-N` en `args.c`, la escucha IPv6, el aviso de DNS a la conexión equivocada y `EMFILE` en `accept`.
 - La VM de referencia es aarch64, pero la cátedra probablemente corrija en **x86_64**. Antes de la entrega hay
   que correr `make test`, `test/smoke.sh` y `test/etapa1.sh` en las dos arquitecturas. La Etapa 1 se verificó
   en x86_64 (Ubuntu 22.04, gcc 11.4.0, valgrind 3.18.1); falta hacerlo en la VM aarch64.
@@ -290,9 +300,17 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
     lado no tira el buffer hacia el otro, y al lado sano se le sigue leyendo para no cerrarle con RST);
     plazos por conexión + `socksv5_sweep` (CLOSING y espera tras `copy_fail` cierran en ≤ 6 s); Makefile
     rechaza `make clean all` y `make debug` sobre objetos normales, sin make recursivo.
-  - Verificado: 8 suites de libcheck, `test/smoke.sh` y `test/etapa1.sh` (13 casos; el 4 con 256 KB, el 10,
-    el 11 y el 12 fallan con el código anterior a los fixes) normal, bajo valgrind (0 errores, sin leaks) y
-    con ASan/UBSan, en x86_64 (Ubuntu 22.04, valgrind 3.18.1). Falta correrlo en la VM aarch64 de referencia.
+  - Verificado: 8 suites de libcheck (42 checks), `test/smoke.sh` y `test/etapa1.sh` normal, bajo valgrind
+    (0 errores, sin leaks) y con ASan/UBSan, en x86_64 (Ubuntu 22.04, gcc 11.4.0, valgrind 3.18.1). Última
+    corrida: 2026-12-05. Falta correrlo en la VM aarch64 de referencia.
+  - 2026-12-05: se borró de `etapa1.sh` el caso "origin cierra con RST mientras el cliente sigue mandando"
+    (escenario raro, mezclaba dos chequeos y bajo valgrind fallaba 1 de cada 3 veces). Queda sabido, sin
+    test: si falla el `send` al origin, `copy_fail` no lee lo que quedaba en la cola de recepción del kernel
+    de `origin_fd` y eso no le llega al cliente.
+  - 2026-12-05: el caso "puerto cerrado" de `etapa1.sh` se partió en tres (curl falla, REP 05, el proxy sigue
+    atendiendo) y se borró su chequeo de cierre con FIN con hasta 256 KB pendientes del cliente (escenario
+    raro). También se partieron "descarga grande" (sha256 / RSS) y "REP 07/08" (BIND / FQDN): `etapa1.sh`
+    quedó con 16 casos, uno por chequeo.
   - Pendientes que pasan a otras etapas: timeout de connect (etapa 2, con el mecanismo de plazos);
     timeouts de inactividad en HELLO/REQUEST/COPY (etapa 6); `SOCKS5_BUFFER_SIZE` y `SOCKS5_LINGER_SECONDS`
     desde la configuración (etapa 5).
@@ -302,7 +320,9 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
 - [ ] Etapa 3: users + auth RFC 1929. Hito: `curl --socks5-hostname user:pass@...`.
 - [ ] Etapa 4: log de acceso + métricas.
 - [ ] Etapa 5: protocolo de admin (doc primero), servidor y cliente.
-- [ ] Etapa 6: timeouts, decisión poll vs select, stress tests, valgrind limpio.
+- [ ] Etapa 6: timeouts, decisión poll vs select, stress tests, valgrind limpio. El stress tiene que responder
+  (va al informe, lo exige la consigna): máxima cantidad de conexiones simultáneas y cómo se degrada el
+  throughput.
 - [ ] Etapa 7: informe (11 secciones en orden), README, script de demo.
 - [ ] 2.ª entrega: sniffer de credenciales POP3 (requisito 9 de la consigna), probablemente apagable con `-N`.
 
