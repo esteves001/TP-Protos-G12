@@ -63,6 +63,33 @@ faltantes..."):
 - `socks5_new`: al sacar del pool decrementa `pool_size`; el pool del
   esqueleto original solo incrementaba.
 
+### Etapa 1
+
+- `hello_read` / `hello_write`: ante `recv`/`send` == -1 pasaban siempre a
+  `ERROR`. Con sockets no bloqueantes `EAGAIN`/`EWOULDBLOCK`/`EINTR` solo
+  significan "reintentar en el próximo evento": ahora se queda en el mismo
+  estado (helper `io_retry`). Mismo criterio en todos los estados nuevos.
+- `hello_write`: al terminar de enviar pasaba a `DONE` (placeholder de la
+  Etapa 0). Ahora entra a `REQUEST_READ` llamando a `request_start`, en vez
+  de solo suscribir `OP_READ` como el esqueleto: si el cliente mandó el
+  request en el mismo segmento que el hello, esos bytes ya están en
+  `read_buffer` y no llegaría ningún `OP_READ` para procesarlos.
+- `REQUEST_READ` y `COPY` no usan `on_arrival`: su inicialización necesita
+  devolver el próximo estado (procesar bytes ya bufferizados, o `ERROR` si
+  falla `selector_set_interest`) y `on_arrival` es `void`. Se entra por
+  `request_start` / `copy_start`, llamadas desde el estado anterior.
+- Los huecos de `struct request_st`, `struct connecting`, `struct copy` y
+  `struct socks5` (`origin_addr`, `origin_addr_len`) se completaron
+  siguiendo los nombres que sugería el esqueleto. `struct connecting` guarda
+  punteros a `client_fd`, `origin_fd`, `wb` y al `status` del request.
+- Si el `connect` falla (inmediato o por `SO_ERROR`) se responde el REP de
+  `errno_to_rep` con BND 0.0.0.0:0 antes de cerrar. El `origin_fd` fallido
+  queda registrado con `OP_NOOP` y lo cierra `socksv5_done`, en lugar de
+  desregistrarlo desde su propio handler.
+- `read_buffer` y `write_buffer` no se resetean entre estados: en `COPY`
+  `read_buffer` es c2o y `write_buffer` es o2c, así que los datos que el
+  cliente mandó detrás del request se reenvían al origin.
+
 ## main.c
 
 - Parseo manual de `argc/argv` reemplazado por `parse_args` (args.c).

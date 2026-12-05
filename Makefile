@@ -4,7 +4,9 @@
 #   make          -> bin/socks5d y bin/client
 #   make test     -> compila y corre tests de libcheck (test/*_test.c)
 #   make debug    -> -O0 -g -fsanitize=address,undefined
-#                    (requiere `make clean` previo: los .o de `make` no llevan ASan)
+#                    (requiere `make clean` previo: los .o de `make` no llevan ASan).
+#                    Deja la marca bin/.debug: `make test` y `make` posteriores
+#                    siguen con sanitizers hasta `make clean`.
 #   make clean
 
 CC      ?= cc
@@ -19,6 +21,34 @@ TEST_DIR   := test
 BIN_DIR    := bin
 OBJ_DIR    := $(BIN_DIR)/obj
 TEST_BIN   := $(BIN_DIR)/test
+
+# --- modo debug -------------------------------------------------------------
+# Activo si se pidió `debug` o si un `make debug` anterior dejó la marca: así
+# `make debug && make test` no linkea tests sin ASan contra objetos con ASan.
+SANITIZE    := -fsanitize=address,undefined
+DEBUG_STAMP := $(BIN_DIR)/.debug
+ifneq ($(filter debug,$(MAKECMDGOALS))$(wildcard $(DEBUG_STAMP)),)
+CFLAGS  := -O0 -g $(SANITIZE) $(filter-out -O2,$(CFLAGS))
+LDFLAGS += $(SANITIZE)
+endif
+
+# La marca se evalúa al arrancar make, así que estas combinaciones dejarían
+# objetos con y sin sanitizers mezclados: se rechazan.
+#  - `make clean all` (o `clean test`, ...): compila con el modo viejo y
+#    después de borrar la marca.
+#  - `make debug` sobre objetos de un `make` normal (sin marca).
+ifneq ($(filter clean,$(MAKECMDGOALS)),)
+ifneq ($(filter-out clean,$(MAKECMDGOALS)),)
+$(error `make clean' va solo: corré `make clean' y después `make $(filter-out clean,$(MAKECMDGOALS))')
+endif
+endif
+ifneq ($(filter debug,$(MAKECMDGOALS)),)
+ifeq ($(wildcard $(DEBUG_STAMP)),)
+ifneq ($(wildcard $(OBJ_DIR)/*.o),)
+$(error hay objetos sin sanitizers en $(OBJ_DIR): corré `make clean' antes de `make debug')
+endif
+endif
+endif
 
 SERVER := $(BIN_DIR)/socks5d
 CLIENT := $(BIN_DIR)/client
@@ -73,8 +103,17 @@ $(TEST_BIN)/%: $(TEST_DIR)/%.c $(LIB_OBJS) | dirs
 test: $(TEST_BINS)
 	@rc=0; for t in $(TEST_BINS); do echo "== $$t"; $$t || rc=1; done; exit $$rc
 
-debug: CFLAGS := -O0 -g -fsanitize=address,undefined $(filter-out -O2,$(CFLAGS))
-debug: LDFLAGS += -fsanitize=address,undefined
+# La marca se escribe ANTES de compilar cualquier objeto (prerrequisito
+# order-only): si la compilación se corta a mitad, los objetos con ASan que
+# hayan quedado siguen marcados como debug. Sin make recursivo, así
+# `make -j debug test` no compila el mismo .o desde dos procesos.
+ifneq ($(filter debug,$(MAKECMDGOALS)),)
+$(SRV_OBJS) $(CLI_OBJS) $(TEST_BINS): | $(DEBUG_STAMP)
+endif
+
+$(DEBUG_STAMP):
+	@mkdir -p $(BIN_DIR) && touch $@
+
 debug: all
 
 clean:

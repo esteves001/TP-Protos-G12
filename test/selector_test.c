@@ -151,7 +151,94 @@ START_TEST (test_selector_register_unregister_register) {
 }
 END_TEST
 
-Suite * 
+/*
+ * Regresión: un fd que se desregistra y se vuelve a registrar (número
+ * reusado) durante handle_iteration no debe recibir los avisos que el
+ * pselect había dado para el dueño anterior.
+ */
+static const int reuse_victim = 10;
+static unsigned  reuse_new_owner_calls = 0;
+
+static void
+reuse_new_owner(struct selector_key *key) {
+    (void) key;
+    reuse_new_owner_calls++;
+}
+
+static void
+reuse_noop(struct selector_key *key) {
+    (void) key;
+}
+
+static const struct fd_handler reuse_new_h = {
+    .handle_read   = reuse_new_owner,
+    .handle_write  = reuse_new_owner,
+};
+
+/** dueño de un fd menor: cierra la víctima y su número se reusa */
+static void
+reuse_closer(struct selector_key *key) {
+    ck_assert_uint_eq(SELECTOR_SUCCESS,
+                      selector_unregister_fd(key->s, reuse_victim));
+    ck_assert_uint_eq(SELECTOR_SUCCESS,
+                      selector_register(key->s, reuse_victim, &reuse_new_h,
+                                        OP_READ | OP_WRITE, NULL));
+}
+
+START_TEST (test_selector_unregister_clears_pending) {
+    reuse_new_owner_calls = 0;
+    fd_selector s = selector_new(INITIAL_SIZE);
+    ck_assert_ptr_nonnull(s);
+
+    const struct fd_handler closer_h = { .handle_read = reuse_closer };
+    const struct fd_handler victim_h = {
+        .handle_read   = reuse_noop,
+        .handle_write  = reuse_noop,
+    };
+    const int closer = 5;
+    ck_assert_uint_eq(SELECTOR_SUCCESS,
+                      selector_register(s, closer, &closer_h, OP_READ, NULL));
+    ck_assert_uint_eq(SELECTOR_SUCCESS,
+                      selector_register(s, reuse_victim, &victim_h,
+                                        OP_READ | OP_WRITE, NULL));
+
+    // lo que habría devuelto pselect: ambos listos
+    FD_ZERO(&s->slave_r);
+    FD_ZERO(&s->slave_w);
+    FD_SET(closer,       &s->slave_r);
+    FD_SET(reuse_victim, &s->slave_r);
+    FD_SET(reuse_victim, &s->slave_w);
+
+    handle_iteration(s);
+    ck_assert_uint_eq(0, reuse_new_owner_calls);
+
+    selector_destroy(s);
+}
+END_TEST
+
+/**
+ * regresión: selector_fd_set_nio leía los flags con F_GETFD (flags del
+ * descriptor, p. ej. FD_CLOEXEC) en vez de F_GETFL (flags de estado), y al
+ * hacer F_SETFL pisaba los que ya tenía el fd, como O_APPEND.
+ */
+START_TEST (test_selector_fd_set_nio_keeps_flags) {
+    int fds[2];
+    ck_assert_int_eq(0, pipe(fds));
+    ck_assert_int_ne(-1, fcntl(fds[1], F_SETFL, O_APPEND));
+
+    ck_assert_int_eq(0, selector_fd_set_nio(fds[1]));
+
+    const int flags = fcntl(fds[1], F_GETFL, 0);
+    ck_assert_int_ne(-1, flags);
+    ck_assert_int_eq(O_NONBLOCK, flags & O_NONBLOCK);
+    ck_assert_int_eq(O_APPEND,   flags & O_APPEND);
+
+    close(fds[0]);
+    close(fds[1]);
+}
+END_TEST
+
+Suite *
 suite(void) {
     Suite *s  = suite_create("nio");
     TCase *tc = tcase_create("nio");
@@ -161,6 +248,8 @@ suite(void) {
     tcase_add_test(tc, test_ensure_capacity);
     tcase_add_test(tc, test_selector_register_fd);
     tcase_add_test(tc, test_selector_register_unregister_register);
+    tcase_add_test(tc, test_selector_unregister_clears_pending);
+    tcase_add_test(tc, test_selector_fd_set_nio_keeps_flags);
     suite_add_tcase(s, tc);
 
     return s;
