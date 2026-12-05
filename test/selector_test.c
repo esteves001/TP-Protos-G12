@@ -216,6 +216,28 @@ START_TEST (test_selector_unregister_clears_pending) {
 }
 END_TEST
 
+/**
+ * regresión: selector_fd_set_nio leía los flags con F_GETFD (flags del
+ * descriptor, p. ej. FD_CLOEXEC) en vez de F_GETFL (flags de estado), y al
+ * hacer F_SETFL pisaba los que ya tenía el fd, como O_APPEND.
+ */
+START_TEST (test_selector_fd_set_nio_keeps_flags) {
+    int fds[2];
+    ck_assert_int_eq(0, pipe(fds));
+    ck_assert_int_ne(-1, fcntl(fds[1], F_SETFL, O_APPEND));
+
+    ck_assert_int_eq(0, selector_fd_set_nio(fds[1]));
+
+    const int flags = fcntl(fds[1], F_GETFL, 0);
+    ck_assert_int_ne(-1, flags);
+    ck_assert_int_eq(O_NONBLOCK, flags & O_NONBLOCK);
+    ck_assert_int_eq(O_APPEND,   flags & O_APPEND);
+
+    close(fds[0]);
+    close(fds[1]);
+}
+END_TEST
+
 Suite *
 suite(void) {
     Suite *s  = suite_create("nio");
@@ -227,6 +249,7 @@ suite(void) {
     tcase_add_test(tc, test_selector_register_fd);
     tcase_add_test(tc, test_selector_register_unregister_register);
     tcase_add_test(tc, test_selector_unregister_clears_pending);
+    tcase_add_test(tc, test_selector_fd_set_nio_keeps_flags);
     suite_add_tcase(s, tc);
 
     return s;
