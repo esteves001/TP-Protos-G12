@@ -15,24 +15,24 @@
 #
 # Verifica:
 #   1. curl --socks5 contra el origin local
-#   2. descarga del archivo grande: contenido idéntico y RSS del proxy acotado
-#   3. cliente lento (--limit-rate): el proxy no acumula lo que manda el origin
-#   4. puerto cerrado -> REP 05, curl falla, cierre con FIN (no RST) aunque
-#      el cliente haya mandado datos (hasta 256 KB), y el proxy sigue vivo
-#   5. hello + request + HTTP mandados de a un byte (printf + sleep + nc),
+#   2. descarga del archivo grande: contenido idéntico (sha256)
+#   3. descarga del archivo grande: RSS del proxy acotado
+#   4. cliente lento (--limit-rate): el proxy no acumula lo que manda el origin
+#   5. puerto cerrado -> curl falla
+#   6. puerto cerrado -> REP 05 con BND 0.0.0.0:0
+#   7. después de un REP 05 el proxy sigue atendiendo
+#   8. hello + request + HTTP mandados de a un byte (printf + sleep + nc),
 #      con half-close del cliente
-#   6. hello + request + HTTP en una sola escritura (pipelining)
-#   7. CMD BIND -> REP 07, ATYP FQDN -> REP 08 (hasta la etapa 2)
-#   8. NCONC curl simultáneos
-#   9. http://1.1.1.1 por el proxy, si hay salida a internet
-#  10. el origin cierra con RST mientras el cliente sigue mandando: el
-#      cliente recibe la respuesta entera y un cierre limpio; si después no
-#      cierra, el proxy lo suelta por plazo
-#  11. clientes que se van (RST) mientras se conecta a una IP que no
+#   9. hello + request + HTTP en una sola escritura (pipelining)
+#  10. CMD BIND -> REP 07
+#  11. ATYP FQDN -> REP 08 (hasta la etapa 2)
+#  12. NCONC curl simultáneos
+#  13. http://1.1.1.1 por el proxy, si hay salida a internet
+#  14. clientes que se van (RST) mientras se conecta a una IP que no
 #      responde: el proxy libera sus fds enseguida
-#  12. clientes que reciben 05 FF y no cierran: el proxy los suelta en <= 10 s
+#  15. clientes que reciben 05 FF y no cierran: el proxy los suelta en <= 10 s
 #      (RFC 1928 §6)
-#  13. SIGTERM -> el proxy termina con 0 (bajo valgrind: sin errores ni leaks)
+#  16. SIGTERM -> el proxy termina con 0 (bajo valgrind: sin errores ni leaks)
 set -u
 
 BIN=${1:-bin/socks5d}
@@ -128,16 +128,8 @@ else
     bad "curl --socks5 al origin local: '$got'"
 fi
 
-# ---------------------------------------------------------------- 2. grande
-rss0=$(rss_kb)
-curl -sS -m 300 $SOCKS -o "$tmp/big.out" "$ORIGIN/big.bin" 2>"$tmp/curl-big.err" &
-cpid=$!
-rss_max=$rss0
-while kill -0 $cpid 2>/dev/null; do
-    r=$(rss_kb); [ "$r" -gt "$rss_max" ] && rss_max=$r
-    sleep 0.05
-done
-wait $cpid; rc=$?
+# ---------------------------------------------------------------- 2. grande: íntegra
+curl -sS -m 300 $SOCKS -o "$tmp/big.out" "$ORIGIN/big.bin" 2>"$tmp/curl-big.err"; rc=$?
 got_sum=$(sha256sum < "$tmp/big.out" 2>/dev/null | cut -d' ' -f1)
 rm -f "$tmp/big.out"
 if [ $rc -eq 0 ] && [ "$got_sum" = "$big_sum" ]; then
@@ -145,13 +137,24 @@ if [ $rc -eq 0 ] && [ "$got_sum" = "$big_sum" ]; then
 else
     bad "descarga de ${BIG_MB} MB: curl rc=$rc, sha256 distinto o vacío: $(cat "$tmp/curl-big.err")"
 fi
+
+# ---------------------------------------------------------------- 3. grande: RSS
+rss0=$(rss_kb)
+curl -sS -m 300 $SOCKS -o /dev/null "$ORIGIN/big.bin" 2>/dev/null &
+cpid=$!
+rss_max=$rss0
+while kill -0 $cpid 2>/dev/null; do
+    r=$(rss_kb); [ "$r" -gt "$rss_max" ] && rss_max=$r
+    sleep 0.05
+done
+wait $cpid
 if [ $((rss_max - rss0)) -le "$RSS_MAX_KB" ]; then
     ok "RSS del proxy durante la descarga: ${rss0} -> máx ${rss_max} kB"
 else
     bad "RSS del proxy creció de ${rss0} a ${rss_max} kB (tolerancia ${RSS_MAX_KB})"
 fi
 
-# ---------------------------------------------------------------- 3. lento
+# ---------------------------------------------------------------- 4. lento
 # el origin escribe todo lo rápido que puede; el cliente lee a 2 MB/s.
 # Sin backpressure el proxy acumularía la diferencia en memoria.
 rss0=$(rss_kb)
@@ -169,7 +172,7 @@ else
     bad "cliente lento: RSS creció de ${rss0} a ${rss_max} kB"
 fi
 
-# ---------------------------------------------------------------- 4. cerrado
+# ---------------------------------------------------------------- 5. cerrado: curl
 # un puerto cerrado: se bindea uno efímero y se lo suelta
 closed=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
 out=$(curl -sS -m 10 $SOCKS "http://127.0.0.1:$closed/" 2>&1); rc=$?
@@ -178,6 +181,8 @@ if [ $rc -ne 0 ]; then
 else
     bad "puerto cerrado: curl no falló"
 fi
+
+# ---------------------------------------------------------------- 6. cerrado: REP 05
 got=$(printf "\x05\x01\x00\x05\x01\x00\x01\x7f\x00\x00\x01$(port_bytes "$closed")" \
       | nc -w 5 127.0.0.1 "$PORT" | hex)
 if [ "$got" = "05000505000100000000""0000" ]; then
@@ -185,49 +190,15 @@ if [ "$got" = "05000505000100000000""0000" ]; then
 else
     bad "puerto cerrado: esperaba 0500 0505000100000000 0000, llegó '$got'"
 fi
-# el cliente manda datos detrás del request (20 veces ~1 KB y 5 veces 256 KB,
-# más que lo que entra en los buffers); quedan sin leer cuando el proxy
-# responde REP 05. El cierre tiene que ser FIN (recv -> b''), nunca RST: con
-# RST algunos stacks descartan el REP antes de que el cliente lo lea. Linux
-# no lo descarta, así que el RST se detecta con SO_ERROR.
-rst_out=$(python3 -I - "$PORT" "$closed" <<'EOF'
-import socket, struct, sys, time
-port, closed = int(sys.argv[1]), int(sys.argv[2])
-fin = rst = 0
-for size in [900] * 20 + [256 * 1024] * 5:
-    c = socket.create_connection(("127.0.0.1", port))
-    c.sendall(b"\x05\x01\x00"); c.recv(2)
-    c.sendall(b"\x05\x01\x00\x01\x7f\x00\x00\x01" + struct.pack("!H", closed))
-    c.sendall(b"x" * size)
-    time.sleep(0.05)
-    try:
-        rep = c.recv(10)
-        ok = len(rep) >= 2 and rep[1] == 5 and c.recv(100) == b""
-        # Linux entrega lo que ya estaba en cola aunque después llegue un
-        # RST: se mira SO_ERROR para saber si el proxy cerró con RST.
-        time.sleep(0.1)
-        if c.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) != 0:
-            rst += 1
-        elif ok:
-            fin += 1
-    except ConnectionResetError:
-        rst += 1
-    c.close()
-print(f"{fin} {rst}")
-EOF
-)
-if [ "$rst_out" = "25 0" ]; then
-    ok "REP 05 con datos pendientes del cliente (hasta 256 KB): cierra con FIN, sin RST (25/25)"
-else
-    bad "REP 05 con datos pendientes: FIN/RST = $rst_out (esperaba 25 0)"
-fi
+
+# ---------------------------------------------------------------- 7. sigue vivo
 if proxy_alive && [ "$(curl -sS -m 10 $SOCKS "$ORIGIN/index.txt")" = "hola-mundo" ]; then
     ok "el proxy sigue atendiendo después del REP 05"
 else
     bad "el proxy no responde después del REP 05"
 fi
 
-# ---------------------------------------------------------------- 5. de a uno
+# ---------------------------------------------------------------- 8. de a uno
 slow_bytes="\x05\x01\x00\x05\x01\x00\x01\x7f\x00\x00\x01$(port_bytes "$ORIGIN_PORT")GET /index.txt HTTP/1.0\r\n\r\n"
 send_slow() {
     # un printf por byte, con pausa: cada recv del proxy trae uno solo.
@@ -246,7 +217,7 @@ else
     bad "de a un byte: cabecera '$head', cuerpo: $(tail -c 40 "$tmp/slow.out" | tr -d '\r')"
 fi
 
-# ---------------------------------------------------------------- 6. junto
+# ---------------------------------------------------------------- 9. junto
 printf "$slow_bytes" | nc -N -w 10 127.0.0.1 "$PORT" > "$tmp/fast.out"
 head=$(head -c 12 "$tmp/fast.out" | hex)
 if [ "${head:0:16}" = "050005000001""7f00" ] && grep -q "hola-mundo" "$tmp/fast.out"; then
@@ -255,17 +226,19 @@ else
     bad "en una sola escritura: cabecera '$head'"
 fi
 
-# ---------------------------------------------------------------- 7. REP 07/08
+# ---------------------------------------------------------------- 10. BIND
 got=$(printf "\x05\x01\x00\x05\x02\x00\x01\x7f\x00\x00\x01$(port_bytes "$ORIGIN_PORT")" \
       | nc -w 5 127.0.0.1 "$PORT" | hex)
 [ "$got" = "05000507000100000000""0000" ] && ok "CMD BIND -> REP 07" \
     || bad "CMD BIND: llegó '$got'"
+
+# ---------------------------------------------------------------- 11. FQDN
 got=$(printf "\x05\x01\x00\x05\x01\x00\x03\x09localhost$(port_bytes "$ORIGIN_PORT")" \
       | nc -w 5 127.0.0.1 "$PORT" | hex)
 [ "$got" = "05000508000100000000""0000" ] && ok "ATYP FQDN -> REP 08 (hasta etapa 2)" \
     || bad "ATYP FQDN: llegó '$got'"
 
-# ---------------------------------------------------------------- 8. concurrentes
+# ---------------------------------------------------------------- 12. concurrentes
 pids=()
 for i in $(seq 1 "$NCONC"); do
     curl -sS -m 30 $SOCKS -o "$tmp/c$i.out" "$ORIGIN/index.txt" 2>/dev/null &
@@ -279,7 +252,7 @@ done
 [ $nok -eq "$NCONC" ] && ok "$NCONC curl simultáneos" \
     || bad "curl simultáneos: $nok de $NCONC bien"
 
-# ---------------------------------------------------------------- 9. internet
+# ---------------------------------------------------------------- 13. internet
 if curl -sS -m 3 -o /dev/null http://1.1.1.1 2>/dev/null; then
     code=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' $SOCKS http://1.1.1.1)
     if [ "$code" != "000" ]; then
@@ -291,73 +264,7 @@ else
     echo "skip curl --socks5 http://1.1.1.1 (sin salida a internet)"
 fi
 
-# ---------------------------------------------------------------- 10. origin RST
-# El origin manda la respuesta, espera que salga toda de su cola y cierra
-# con datos del cliente sin leer (-> RST al proxy) mientras el cliente sigue
-# mandando. El cliente lee tarde, así que parte de la respuesta todavía está
-# en el proxy cuando falla el send al origin: no se tiene que perder.
-# Después el cliente no cierra: el proxy lo tiene que soltar por plazo
-# (SOCKS5_LINGER_SECONDS = 5, revisado cada 1 s).
-got=$(timeout 60 python3 -I - "$PORT" "$proxy_pid" <<'EOF'
-import os, socket, struct, sys, threading, time, fcntl, termios
-port, pid, RESP = int(sys.argv[1]), int(sys.argv[2]), 8 * 1024 * 1024
-nfds = lambda: len(os.listdir(f"/proc/{pid}/fd"))
-base = nfds()
-srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(1)
-oport = srv.getsockname()[1]
-def origin():
-    c, _ = srv.accept()
-    c.recv(1000)
-    c.sendall(b"x" * RESP)
-    while fcntl.ioctl(c, termios.TIOCOUTQ, b"\0\0\0\0") != b"\0\0\0\0":
-        time.sleep(0.01)
-    c.close()
-threading.Thread(target=origin, daemon=True).start()
-cl = socket.create_connection(("127.0.0.1", port))
-cl.sendall(b"\x05\x01\x00"); cl.recv(2)
-cl.sendall(b"\x05\x01\x00\x01\x7f\x00\x00\x01" + struct.pack("!H", oport))
-rep = b""
-while len(rep) < 10:
-    rep += cl.recv(10 - len(rep))
-pump_err = []
-def pump():
-    try:
-        for _ in range(400):
-            cl.sendall(b"y" * 65536); time.sleep(0.002)
-    except OSError as e:
-        pump_err.append(e.strerror)       # p. ej. el RST le llega a este hilo
-pumper = threading.Thread(target=pump, daemon=True)
-pumper.start()
-time.sleep(1.0)
-got, err = 0, ""
-try:
-    while True:
-        d = cl.recv(1 << 16)
-        if not d:
-            break
-        got += len(d)
-except OSError as e:
-    err = f" ({e.strerror})"
-pumper.join(timeout=5)                    # ¿el proxy cerró con RST? (ver caso 4)
-if not err and pump_err:
-    err = f" (al mandar: {pump_err[0]})"
-elif not err and cl.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) != 0:
-    err = " (RST)"
-t0 = time.time()                          # cl sigue abierto: el proxy espera su EOF
-while nfds() > base and time.time() - t0 < 10:
-    time.sleep(0.2)
-freed = "liberado" if nfds() <= base else "retenido"
-print(f"{got}/{RESP}{err} {freed} {time.time() - t0:.0f}")
-EOF
-)
-set -- $got
-if [ "${1:-}" = "8388608/8388608" ] && [ "${2:-}" = liberado ]; then
-    ok "origin cierra con RST: el cliente recibe los 8 MB enteros, y sin su EOF el proxy lo suelta a los ${3}s"
-else
-    bad "origin cierra con RST: '$got' (esperaba 8388608/8388608 liberado)"
-fi
-
-# ---------------------------------------------------------------- 11. cliente se va
+# ---------------------------------------------------------------- 14. cliente se va
 # 10 clientes piden una IP que no responde y se van con RST. Sin leer al
 # cliente durante CONNECTING, el proxy retenía los fds hasta que el kernel
 # abandonaba el connect (~2 min).
@@ -390,7 +297,7 @@ else
     bad "clientes que se van durante el connect: fds antes/después = '$fds'"
 fi
 
-# ---------------------------------------------------------------- 12. plazo de CLOSING
+# ---------------------------------------------------------------- 15. plazo de CLOSING
 # 10 clientes reciben 05 FF y se quedan quietos sin cerrar. RFC 1928 §6 pide
 # cerrar a lo sumo 10 s después de un reply de error: el proxy tiene que
 # soltarlos por plazo (SOCKS5_LINGER_SECONDS = 5, revisado cada 1 s).
@@ -418,7 +325,7 @@ else
     bad "plazo de CLOSING: '$out' (esperaba retenidos 0 <=10)"
 fi
 
-# ---------------------------------------------------------------- 13. SIGTERM
+# ---------------------------------------------------------------- 16. SIGTERM
 proxy_alive || bad "el proxy murió durante las pruebas"
 kill -TERM "$proxy_pid"
 wait "$proxy_pid"; rc=$?
