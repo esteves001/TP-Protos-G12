@@ -289,7 +289,7 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
 Mantener esta sección al día. Marcar con `[x]` lo terminado.
 
 - [x] Etapa 0 (cerrada 2026-11-24, rama `etapa-0` → `main`): patches aplicados, Makefile con deps automáticas, compila sin warnings, 7 suites de libcheck al 100 % (incluye `hello_test`), humo `test/smoke.sh` ok bajo valgrind y ASan/UBSan, `fcntl` y `stm.h` corregidos, `args` integrado en `main`, `hello` implementado, `socks5nio.c` compila con TODOs de etapa 1.
-- [x] Etapa 1 (2026-12-03/04, ramas `etapa-1-request` → `etapa-1-proxy`, **falta merge a `main`**): hello +
+- [x] Etapa 1 (cerrada 2026-12-05, ramas `etapa-1-request` → `etapa-1-proxy` → `main`): hello +
   request IPv4 + connecting + copy. Hito `curl --socks5 127.0.0.1:1080 http://1.1.1.1` ok (también HTTPS y
   keep-alive).
   - `request.{h,c}` con 22 checks; estados REQUEST_READ, CONNECTING, REQUEST_WRITE, COPY y CLOSING en
@@ -328,11 +328,8 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
 
 ### Estado actual (2026-12-05)
 
-- Ramas: el código de `main` sigue en el merge de la Etapa 0 (`b3c71d1`). La Etapa 1 está completa en
-  `etapa-1-proxy` (incluye `etapa-1-request`), pusheada a `origin`; **falta el merge a `main`**. Este archivo
-  es el mismo en las dos ramas y describe el estado de `etapa-1-proxy`: hasta el merge, en `main` todavía no
-  existen `src/request.{c,h}`, `test/request_test.c`, `test/etapa1.sh`, los estados REQUEST_READ…CLOSING ni
-  los plazos (§5). Al mergear, borrar esta aclaración.
+- Ramas: `main` tiene la Etapa 1 completa (merge de `etapa-1-proxy`, 2026-12-05). Tests pasan sobre `main` en
+  las tres variantes en x86_64. No hay rama de trabajo abierta.
 - Regla: el `AGENTS.md` de `main` refleja siempre el estado completo del proyecto, incluido el trabajo que
   todavía está en otras ramas. Cada vez que se actualiza en una rama, llevar el mismo archivo a `main`.
 - Qué funciona: proxy SOCKS5 sin autenticación hacia destinos IPv4 (probado con HTTP, HTTPS y keep-alive;
@@ -340,12 +337,8 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   un reply de error, plazos por conexión.
 - Qué no: FQDN e IPv6 (REP 08), usuario/contraseña (`05 01 02` → `05 FF`), timeout de connect y de
   inactividad (solo hay plazo tras un error), log, métricas, admin, cliente, informe.
-- Para cerrar la Etapa 1, en orden:
-  1. Autoría (§6): los commits de la Etapa 1 figuran como `gnaso10`. Como ya están pusheados, no reescribir la
-     historia: agregar la entrada del autor real en `.mailmap` (igual que con `esteves001`).
-  2. Correr `make test`, `test/smoke.sh` y `test/etapa1.sh` (normal, valgrind, ASan/UBSan) en la VM aarch64.
-  3. Merge `etapa-1-proxy` → `main`.
-- Siguiente: Etapa 2, en una rama `etapa-2` desde `main` ya mergeado. Primero el fix del aviso de DNS (§7),
+- Pendiente antes de la entrega: correr los tests en la VM aarch64 (se decidió mergear sin hacerlo, ver §7).
+- Siguiente: Etapa 2, en una rama `etapa-2` desde `main`. Primero el fix del aviso de DNS (§7),
   después IPv6 en CONNECTING, RESOLV con thread, iteración de `addrinfo`, errno → REP completo, timeout de
   connect con el mecanismo de plazos y `-l` con IPv6 en `main.c`.
 - Decisiones abiertas del grupo: `python3` como dependencia de test (§2.4, lo usa `test/etapa1.sh`);
