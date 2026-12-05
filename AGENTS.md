@@ -233,14 +233,15 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
 
 ## 7. Cosas conocidas del esqueleto de la cátedra
 
-- `selector_fd_set_nio` usa `F_GETFD` donde debe usar `F_GETFL`. Corregido/por corregir; mencionar en el informe.
+- `selector_fd_set_nio` usaba `F_GETFD` donde debe usar `F_GETFL`. **Corregido** en la Etapa 0; mencionar en el
+  informe.
 - `ITEMS_MAX_SIZE = FD_SETSIZE = 1024`: 500 clientes × 2 fds está al borde. Decisión pendiente: documentar el
   techo o reimplementar `selector.c` con `poll` manteniendo la interfaz de `selector.h`.
-- `listen(fd, 20)` en `main.c` es poco para el stress test; usar ≥ 128.
+- `listen(fd, 20)` en `main.c` era poco para el stress test. **Corregido** en la Etapa 0 (`listen(fd, 128)`).
 - `main.c`: `select_timeout` bajado de 10 s a 1 s y llamada a `socksv5_sweep` después de cada
   `selector_select` (ver "Plazos" en §5). Etapa 1.
 - `main.c` escucha solo en `AF_INET`. Debe soportar `-l` con IPv6.
-- `stm.h` tiene un `struct selector_key *key;` global suelto. Eliminar.
+- `stm.h` tenía un `struct selector_key *key;` global suelto. **Eliminado** en la Etapa 0.
 - `args.c` tiene `-N` (disectors). Probablemente sirva para apagar el sniffer de credenciales POP3
   (requisito 9 de la consigna, solo 2.ª entrega). Esperar el documento de parámetros de la cátedra.
 - `selector_unregister_fd` no limpiaba `slave_r/slave_w`: un fd cerrado y reusado en la misma iteración de
@@ -257,11 +258,10 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
   los estados quedó como `TODO(etapa-1)`. Además `hello_process` no enviaba el `05 FF` antes de cerrar,
   `d->method` quedaba sin inicializar y `main.c` salía con código 1 en la terminación normal. Todo documentado
   en `docs/cambios-esqueleto.md`.
-- Los puntos de arriba marcados como "por corregir" (`F_GETFD`, global de `stm.h`, `listen(20)`) ya están
-  corregidos en la Etapa 0; `-N` en `args.c` y la escucha IPv6 siguen pendientes.
-- La VM de desarrollo es aarch64, pero la cátedra probablemente corrija en **x86_64**. Antes de la entrega hay
-  que compilar y correr `make test` + `test/smoke.sh` en x86_64 al menos una vez (p. ej. contenedor Docker
-  `ubuntu` amd64 o una VM x86).
+- Siguen pendientes: `-N` en `args.c`, la escucha IPv6 y el aviso de DNS a la conexión equivocada.
+- La VM de referencia es aarch64, pero la cátedra probablemente corrija en **x86_64**. Antes de la entrega hay
+  que correr `make test`, `test/smoke.sh` y `test/etapa1.sh` en las dos arquitecturas. La Etapa 1 se verificó
+  en x86_64 (Ubuntu 22.04, gcc 11.4.0, valgrind 3.18.1); falta hacerlo en la VM aarch64.
 
 ## 8. Lo que un agente NO debe hacer
 
@@ -306,17 +306,31 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
 - [ ] Etapa 7: informe (11 secciones en orden), README, script de demo.
 - [ ] 2.ª entrega: sniffer de credenciales POP3 (requisito 9 de la consigna), probablemente apagable con `-N`.
 
-### Estado actual (2026-12-04)
+### Estado actual (2026-12-05)
 
-- Rama de trabajo: `etapa-1-proxy`, todo commiteado y **sin pushear**; falta el merge a `main`.
-- Qué funciona: proxy SOCKS5 sin autenticación hacia destinos IPv4 (probado con HTTP, HTTPS y keep-alive; sirve para cualquier TCP),
-  conexiones persistentes, backpressure, errores REP 05/07/08.
+- Ramas: el código de `main` sigue en el merge de la Etapa 0 (`b3c71d1`). La Etapa 1 está completa en
+  `etapa-1-proxy` (incluye `etapa-1-request`), pusheada a `origin`; **falta el merge a `main`**. Este archivo
+  es el mismo en las dos ramas y describe el estado de `etapa-1-proxy`: hasta el merge, en `main` todavía no
+  existen `src/request.{c,h}`, `test/request_test.c`, `test/etapa1.sh`, los estados REQUEST_READ…CLOSING ni
+  los plazos (§5). Al mergear, borrar esta aclaración.
+- Regla: el `AGENTS.md` de `main` refleja siempre el estado completo del proyecto, incluido el trabajo que
+  todavía está en otras ramas. Cada vez que se actualiza en una rama, llevar el mismo archivo a `main`.
+- Qué funciona: proxy SOCKS5 sin autenticación hacia destinos IPv4 (probado con HTTP, HTTPS y keep-alive;
+  sirve para cualquier TCP), conexiones persistentes, backpressure, errores REP 05/07/08, cierre con FIN tras
+  un reply de error, plazos por conexión.
 - Qué no: FQDN e IPv6 (REP 08), usuario/contraseña (`05 01 02` → `05 FF`), timeout de connect y de
   inactividad (solo hay plazo tras un error), log, métricas, admin, cliente, informe.
+- Para cerrar la Etapa 1, en orden:
+  1. Autoría (§6): los commits de la Etapa 1 figuran como `gnaso10`. Como ya están pusheados, no reescribir la
+     historia: agregar la entrada del autor real en `.mailmap` (igual que con `esteves001`).
+  2. Correr `make test`, `test/smoke.sh` y `test/etapa1.sh` (normal, valgrind, ASan/UBSan) en la VM aarch64.
+  3. Merge `etapa-1-proxy` → `main`.
+- Siguiente: Etapa 2, en una rama `etapa-2` desde `main` ya mergeado. Primero el fix del aviso de DNS (§7),
+  después IPv6 en CONNECTING, RESOLV con thread, iteración de `addrinfo`, errno → REP completo, timeout de
+  connect con el mecanismo de plazos y `-l` con IPv6 en `main.c`.
 - Decisiones abiertas del grupo: `python3` como dependencia de test (§2.4, lo usa `test/etapa1.sh`);
   `select` vs `poll` (§7); formato del protocolo de admin; política de auth (¿con usuarios cargados se exige
   `0x02`?).
-- Antes de pushear: autor de los commits con nombre real (§6), hoy figura `gnaso10`.
 
 ## 10. Referencias
 
