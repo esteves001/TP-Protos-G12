@@ -118,7 +118,8 @@ El desarrollo se hace por SSH remoto sobre la VM; macOS no es target (faltan `MS
 
 - `make test` necesita libcheck (`check` + `pkg-config`); sin eso el link falla.
 - Cada verificación (`make test`, `smoke.sh`, `etapa1.sh`, `etapa5.sh`) se corre en tres variantes: normal, bajo valgrind
-  (0 errores, sin leaks) y con ASan/UBSan (`make clean && make debug && make test`).
+  (0 errores, sin leaks) y con ASan/UBSan (`make clean && make debug && make test`). `make test` bajo valgrind:
+  `valgrind --leak-check=full --error-exitcode=1 bin/test/foo_test` por suite (valgrind sigue los `fork` de libcheck).
 - `make debug` requiere `make clean` antes: los `.o` de `make` no llevan ASan/UBSan y se mezclarían
   (el Makefile lo rechaza con un error). Escribe la marca `bin/.debug` antes de compilar cualquier objeto,
   así que `make test` (y `make`) posteriores siguen con sanitizers hasta `make clean`. `make clean` va solo
@@ -276,6 +277,8 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
   consigna, uso normal de clientes como curl). No agregar casos para escenarios raros (p. ej. un origin que
   cierra con RST mientras el cliente sigue mandando). Si aparece un bug en un escenario raro, primero se cuenta
   y se pregunta al grupo, antes de agregar test o arreglo.
+- Cada test fija el estado que necesita: no depende del orden ni del aislamiento por `fork` de libcheck (tiene
+  que pasar también con `CK_FORK=no`).
 - Todo bug del esqueleto que se corrige lleva su test de regresión, que tiene que fallar con el código viejo.
 - `recv`/`send` siempre con `MSG_NOSIGNAL` en `send` (evita SIGPIPE) o `signal(SIGPIPE, SIG_IGN)` en `main`.
 - Errores de `selector_*` se verifican siempre (`SELECTOR_SUCCESS`). Un fd nunca se cierra sin desregistrarlo
@@ -370,15 +373,15 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   `item->data`, o descartar los jobs del fd al desregistrar.
 - [ ] Etapa 3: users + auth RFC 1929. Hito: `curl --socks5-hostname user:pass@...`.
 - [ ] Etapa 4: log de acceso + métricas.
-- [x] Etapa 5 (2026-12-05, rama `etapa-5-admin`, **sin commitear ni mergear**): protocolo de admin, servidor,
+- [x] Etapa 5 (2026-12-05, rama `etapa-5-admin`, pusheada, **sin mergear**): protocolo de admin, servidor,
   configuración en caliente y cliente.
   - `docs/protocolo-admin.txt` (versión 1), `config.{c,h}`, `admin_parser.{c,h}`, `admin.{c,h}`,
     `client/client.c`; cambios mínimos en `socks5nio.c` (buffers según `buffer_size`, plazo según
     `linger_timeout`), `main.c` (socket de admin) y `args.c` (`-a`).
-  - Tests: `config_test` (10), `admin_parser_test` (21), `admin_test` (29), `test/etapa5.sh` (22 casos).
+  - Tests: `config_test` (18), `admin_parser_test` (23), `admin_test` (34), `test/etapa5.sh` (26 casos).
   - Verificado el 2026-12-05 en x86_64 (Ubuntu 22.04, gcc 11.4.0, valgrind 3.18.1): `make` y `make debug` sin
-    warnings, 11 suites de libcheck al 100 %, `smoke.sh`, `etapa1.sh` y `etapa5.sh` normal, bajo valgrind (0
-    errores, sin leaks) y con ASan/UBSan. Falta aarch64.
+    warnings, 11 suites de libcheck al 100 % (también con `CK_FORK=no`), `smoke.sh`, `etapa1.sh` y `etapa5.sh`
+    normal, y todo eso bajo valgrind (0 errores, sin leaks) y con ASan/UBSan. Falta aarch64.
   - Pendiente: cablear `admin_ops` en `main.c` cuando existan `users` (etapa 3) y `metrics` (etapa 4); hasta
     entonces `STATS`, `USERS`, `ADDUSER`, `DELUSER` y `PASSWD` responden 503.
 - [ ] Etapa 6: timeouts, decisión poll vs select, stress tests, valgrind limpio. Seguridad del admin (code
@@ -393,7 +396,7 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
 ### Estado actual (2026-12-05)
 
 - Ramas: `main` tiene la Etapa 1 completa (merge de `etapa-1-proxy`, 2026-12-05). La Etapa 5 está en
-  `etapa-5-admin` (desde `main`, sin commitear). Las Etapas 2, 3 y 4 las hacen otros integrantes en paralelo.
+  `etapa-5-admin` (desde `main`, pusheada, falta mergear). Las Etapas 2, 3 y 4 las hacen otros integrantes en paralelo.
 - Regla: el `AGENTS.md` de `main` refleja siempre el estado completo del proyecto, incluido el trabajo que
   todavía está en otras ramas. Cada vez que se actualiza en una rama, llevar el mismo archivo a `main`.
 - Qué funciona: proxy SOCKS5 sin autenticación hacia destinos IPv4 (probado con HTTP, HTTPS y keep-alive;
