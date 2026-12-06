@@ -129,6 +129,62 @@ El desarrollo se hace por SSH remoto sobre la VM; macOS no es target (faltan `MS
 - El `ulimit -n` de la VM es **524288**. El stress test tiene que dejar registrado con qué límite se corrió,
   y probarse también con `ulimit -n 1024` y `ulimit -n 4096` (el techo de `FD_SETSIZE` es 1024, ver §7).
 
+### Verificación de una etapa en la VM (para un agente que corre ahí)
+
+Secuencia completa, en este orden, desde la raíz del repo y en la rama a verificar. Cada comando se corre
+entero y se analiza su salida antes de pasar al siguiente. Si uno falla, anotar la salida completa del
+fallo y seguir con el resto: el informe final tiene que decir qué pasó y qué no.
+
+```sh
+make clean && make                                   # 1
+make test                                            # 2
+test/smoke.sh  bin/socks5d 1080                      # 3
+test/etapa1.sh bin/socks5d 1080                      # 4  (~30 s, baja 200 MB)
+test/etapa3.sh bin/socks5d 1080                      # 5  (~10 s, el caso 18 espera 5 s a propósito)
+test/etapa5.sh bin/socks5d 1080                      # 6
+test/etapa3.sh bin/socks5d 1080 valgrind             # 7  (2-3× más lento)
+test/etapa5.sh bin/socks5d 1080 valgrind             # 8
+for t in bin/test/*_test; do valgrind -q --leak-check=full --error-exitcode=1 $t | tail -1; done   # 9
+make clean && make debug && make test                # 10 ASan/UBSan
+test/etapa3.sh bin/socks5d 1080                      # 11 bajo ASan/UBSan
+test/etapa5.sh bin/socks5d 1080                      # 12 bajo ASan/UBSan
+make clean
+```
+
+Salida esperada:
+
+| # | Qué mirar | Esperado |
+|---|---|---|
+| 1, 10 | líneas con `warning:` o `error:` | ninguna |
+| 2, 10 | una línea `100%: Checks: N, Failures: 0, Errors: 0` por suite | 13 suites: admin_parser 23, admin 34, auth 20, buffer 1, config 18, hello 7, netutils 2, parser 1, parser_utils 1, request 22, selector 7, stm 1, users 31 |
+| 3 | líneas `ok` / `FAIL` | 5 `ok`, 0 `FAIL`; `SIGTERM: exit code 0` |
+| 4 | última línea | `== etapa1: todo ok` (16 `ok`; el caso `http://1.1.1.1` se salta sin internet) |
+| 5, 11 | última línea | `== etapa3: todo ok` (19 `ok`) |
+| 6, 12 | última línea | `== etapa5: todo ok` (26 `ok`) |
+| 7, 8 | antes del `todo ok` | `valgrind: All heap blocks were freed -- no leaks are possible` y `valgrind: ERROR SUMMARY: 0 errors from 0 contexts` |
+| 9 | una línea por suite | `100%: ...` sin ninguna línea `==PID==` de valgrind en medio |
+| 11, 12 | sección `--- stderr del proxy:` al final | ausente o vacía. `AddressSanitizer`, `LeakSanitizer` o `runtime error:` = falla |
+
+Cómo clasificar una falla:
+
+- `el origin no levantó` → falta `python3`. Entorno, no código.
+- `el proxy no levantó` / `el admin no levantó` → puerto ocupado. Los scripts usan `puerto`, `puerto+7000` (admin)
+  y `puerto+17000` (origin); con `1080` el admin cae en `8080`. Reintentar con otro puerto base
+  (`test/etapa3.sh bin/socks5d 2080`). Entorno, no código.
+- `make test` no linkea (`cannot find -lcheck`) → falta `check` o `pkg-config`. Entorno.
+- `FAIL` en un caso con el proxy vivo → bug de código o del script. Guardar la línea `FAIL` completa (trae lo
+  que llegó vs. lo esperado) y la sección `--- stderr del proxy:`.
+- `SIGTERM: exit code` ≠ 0 bajo valgrind → leak o error de memoria; el script imprime las líneas `definitely
+  lost` / `ERROR SUMMARY` y el log completo.
+- `100%` con `Checks` distinto de la tabla → se agregaron o perdieron tests; no es falla pero hay que
+  actualizar esta tabla y §9.
+- Un `FAIL` que no se repite al correr de nuevo → anotarlo igual como intermitente, con la salida. No
+  "arreglar" el test para que pase.
+
+Al terminar, reportar: arquitectura (`uname -m`), versiones (`gcc --version | head -1`, `valgrind --version`),
+`ulimit -n`, y por cada uno de los 12 pasos: ok / falla con la evidencia. Si todo pasó, actualizar en §9 la
+línea "Verificado ... Falta aarch64" de la etapa correspondiente con la fecha y las versiones.
+
 ## 5. Arquitectura (lo que hay que tener en la cabeza para tocar cualquier cosa)
 
 ### Tres capas desacopladas
