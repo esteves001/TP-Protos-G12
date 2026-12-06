@@ -393,9 +393,10 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
 - `selector_unregister_fd` no limpiaba `slave_r/slave_w`: un fd cerrado y reusado en la misma iteración de
   `handle_iteration` heredaba avisos viejos (permitía responder REP 00 antes de conectar). **Corregido** en la
   Etapa 1, con test de regresión en `selector_test.c`.
-- `handle_block_notifications` busca la conexión solo por número de fd: si el fd se cerró y se reusó
-  mientras corría `getaddrinfo`, el aviso del thread le llega a otra conexión. **Pendiente**: resolverlo antes
-  de implementar RESOLV (Etapa 2).
+- `handle_block_notifications` buscaba la conexión solo por número de fd: si el fd se cerraba y se reusaba
+  mientras corría `getaddrinfo`, el aviso del thread le llegaba a otra conexión. **Corregido** en la Etapa 2:
+  `selector_notify_block(s, fd, data)` y el aviso solo se despacha si el fd sigue registrado con ese `data`.
+  Regresión en `selector_test.c`.
 - `hello_process` solo aceptaba método `0x00`. **Corregido** en la Etapa 3: `on_hello_method` exige `0x02` si
   hay usuarios cargados y `0x00` si no.
 - `socksv5_passive_accept`: si `accept` falla con `EMFILE`/`ENFILE`, la conexión queda en el backlog, el fd
@@ -408,7 +409,7 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
   los estados quedó como `TODO(etapa-1)`. Además `hello_process` no enviaba el `05 FF` antes de cerrar,
   `d->method` quedaba sin inicializar y `main.c` salía con código 1 en la terminación normal. Todo documentado
   en `docs/cambios-esqueleto.md`.
-- Siguen pendientes: `-N` en `args.c`, la escucha IPv6, el aviso de DNS a la conexión equivocada y `EMFILE` en `accept`
+- Siguen pendientes: `-N` en `args.c`, la escucha IPv6 y `EMFILE` en `accept`
   (también en `admin_passive_accept`, mismo arreglo).
 - La VM de referencia es aarch64, pero la cátedra probablemente corrija en **x86_64**. Antes de la entrega hay
   que correr toda la secuencia de §4 en las dos arquitecturas. Al cierre de la Etapa 3 (2026-12-05) la
@@ -456,9 +457,14 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   - Pendientes que pasan a otras etapas: timeout de connect (etapa 2, con el mecanismo de plazos);
     timeouts de inactividad en HELLO/REQUEST/COPY (etapa 6); `SOCKS5_BUFFER_SIZE` y `SOCKS5_LINGER_SECONDS`
     desde la configuración (hecho en la etapa 5).
-- [ ] Etapa 2: IPv6, FQDN con thread, iteración de addrinfo, errno → REP, escucha IPv6. **Antes de RESOLV**:
-  resolver el aviso de DNS a la conexión equivocada (ver §7): guardar `data` en el job y compararlo con
-  `item->data`, o descartar los jobs del fd al desregistrar.
+- [ ] Etapa 2 (en curso, rama `etapa-2`): IPv6, FQDN con thread, iteración de addrinfo, errno → REP, timeout
+  de connect, escucha IPv6.
+  - [x] Paso 1: aviso de DNS a la conexión equivocada (§7). `selector_notify_block` lleva `data`; 3 checks
+    nuevos en `selector_test.c` (10 en total).
+  - Diseño de RESOLV acordado: el thread recibe un `struct resolv_job` propio (nombre, puerto, resultado,
+    error) y no toca el `struct socks5`; la conexión retiene una referencia (`references++`) mientras corre
+    el thread; si el plazo vence en RESOLV, el sweep marca la conexión como cancelada (no la cierra) y se
+    libera al llegar el aviso.
 - [x] Etapa 3 (cerrada 2026-12-05, rama `etapa-3-auth` → `main`): users + auth
   RFC 1929. Hito `curl --socks5 juan:1234@127.0.0.1:1080 ...` ok; `--socks5-hostname` queda para la etapa 2 (FQDN).
   - `users.{c,h}` (tabla de 64, contrato `admin_ops`), `auth.{c,h}` (parser + marshall, patrón `hello`),

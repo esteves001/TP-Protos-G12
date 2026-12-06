@@ -216,6 +216,92 @@ START_TEST (test_selector_unregister_clears_pending) {
 }
 END_TEST
 
+/*
+ * Avisos de trabajos bloqueantes (selector_notify_block). El test llama a
+ * notify desde el mismo thread: con conf.signal == 0 (no se llamó a
+ * selector_init) el pthread_kill solo verifica que el thread exista.
+ */
+static unsigned block_calls = 0;
+static void    *block_data  = NULL;
+
+static void block_callback(struct selector_key *key) {
+    block_calls++;
+    block_data = key->data;
+}
+
+static const struct fd_handler block_h = {
+    .handle_block = block_callback,
+};
+
+static void *const block_owner     = (void *)0xA1;
+static void *const block_new_owner = (void *)0xB2;
+
+/** el aviso llega al fd que lanzó el trabajo, con su data */
+START_TEST(test_selector_notify_block) {
+    block_calls   = 0;
+    block_data    = NULL;
+    fd_selector s = selector_new(INITIAL_SIZE);
+    ck_assert_ptr_nonnull(s);
+    s->selector_thread = pthread_self();
+
+    const int fd = 10;
+    ck_assert_uint_eq(SELECTOR_SUCCESS, selector_register(s, fd, &block_h, OP_NOOP, block_owner));
+    ck_assert_uint_eq(SELECTOR_SUCCESS, selector_notify_block(s, fd, block_owner));
+
+    handle_block_notifications(s);
+    ck_assert_uint_eq(1, block_calls);
+    ck_assert_ptr_eq(block_owner, block_data);
+
+    selector_destroy(s);
+}
+END_TEST
+
+/*
+ * Regresión: handle_block_notifications buscaba al destinatario solo por
+ * número de fd. Si la conexión que lanzó el trabajo se cerraba y su fd se
+ * reusaba antes del aviso, el resultado le llegaba al dueño nuevo.
+ */
+START_TEST(test_selector_notify_block_reused_fd) {
+    block_calls   = 0;
+    fd_selector s = selector_new(INITIAL_SIZE);
+    ck_assert_ptr_nonnull(s);
+    s->selector_thread = pthread_self();
+
+    const int fd = 10;
+    ck_assert_uint_eq(SELECTOR_SUCCESS, selector_register(s, fd, &block_h, OP_NOOP, block_owner));
+    ck_assert_uint_eq(SELECTOR_SUCCESS, selector_notify_block(s, fd, block_owner));
+    // el dueño se va y el número de fd se reusa antes del aviso
+    ck_assert_uint_eq(SELECTOR_SUCCESS, selector_unregister_fd(s, fd));
+    ck_assert_uint_eq(SELECTOR_SUCCESS,
+                      selector_register(s, fd, &block_h, OP_NOOP, block_new_owner));
+
+    handle_block_notifications(s);
+    ck_assert_uint_eq(0, block_calls);
+
+    selector_destroy(s);
+}
+END_TEST
+
+/** aviso para un fd que ya no está registrado: se descarta sin leak */
+START_TEST(test_selector_notify_block_unregistered_fd) {
+    block_calls   = 0;
+    fd_selector s = selector_new(INITIAL_SIZE);
+    ck_assert_ptr_nonnull(s);
+    s->selector_thread = pthread_self();
+
+    const int fd = 10;
+    ck_assert_uint_eq(SELECTOR_SUCCESS, selector_register(s, fd, &block_h, OP_NOOP, block_owner));
+    ck_assert_uint_eq(SELECTOR_SUCCESS, selector_notify_block(s, fd, block_owner));
+    ck_assert_uint_eq(SELECTOR_SUCCESS, selector_unregister_fd(s, fd));
+
+    handle_block_notifications(s);
+    ck_assert_uint_eq(0, block_calls);
+    ck_assert_ptr_null(s->resolution_jobs);
+
+    selector_destroy(s);
+}
+END_TEST
+
 /**
  * regresión: selector_fd_set_nio leía los flags con F_GETFD (flags del
  * descriptor, p. ej. FD_CLOEXEC) en vez de F_GETFL (flags de estado), y al
@@ -250,6 +336,9 @@ suite(void) {
     tcase_add_test(tc, test_selector_register_unregister_register);
     tcase_add_test(tc, test_selector_unregister_clears_pending);
     tcase_add_test(tc, test_selector_fd_set_nio_keeps_flags);
+    tcase_add_test(tc, test_selector_notify_block);
+    tcase_add_test(tc, test_selector_notify_block_reused_fd);
+    tcase_add_test(tc, test_selector_notify_block_unregistered_fd);
     suite_add_tcase(s, tc);
 
     return s;

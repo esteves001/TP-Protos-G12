@@ -14,6 +14,18 @@ Formato: archivo, qué se cambió, por qué, commit.
   pisar `O_APPEND` u otros flags del archivo. Etapa 0.
 - Nota: el `fcntl(i, F_GETFD, 0)` en el manejo de `EBADF` dentro de
   `selector_select` es correcto (solo detecta si el fd es válido) y queda.
+- `selector_notify_block(s, fd)` → `selector_notify_block(s, fd, data)`.
+  `handle_block_notifications` buscaba al destinatario del aviso solo por
+  número de fd: si la conexión que lanzó el trabajo (el `getaddrinfo` de
+  RESOLV) se cerraba y su fd se reusaba antes del aviso, el resultado le
+  llegaba a la conexión nueva. Ahora el job guarda el `data` del que lo
+  lanzó (el campo `data` de `struct blocking_job` ya existía, sin usar) y el
+  aviso se despacha solo si el fd sigue registrado con ese mismo `data`; si
+  no, se descarta. Regresión en `selector_test.c`
+  (`test_selector_notify_block_reused_fd`, falla con el código viejo). La
+  comparación de punteros alcanza porque la conexión retiene una referencia
+  mientras corre el trabajo, así que su `struct socks5` no vuelve al pool
+  ni se reusa antes del aviso. Etapa 2.
 
 ## stm.h
 
