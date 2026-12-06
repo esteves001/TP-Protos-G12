@@ -194,6 +194,32 @@ usuarios) y `auth.{c,h}` (parser RFC 1929, mismo patrón que `hello`).
 - `user()` valida que usuario y clave tengan de 1 a 255 bytes (límite de
   RFC 1929, también el del parser del admin). Vale para `-u` y `-a`.
 
+## Etapa 2 (IPv6, FQDN)
+
+Módulo nuevo `resolv.{h,c}` (getaddrinfo en un thread aparte). Cambios sobre
+código de la cátedra:
+
+### selector.c / selector.h
+
+- `selector_notify_block` recibe `data` (ver la sección `selector.c` arriba).
+
+### socks5nio.c
+
+- `request_process`: ATYP 04 conecta directo (antes respondía REP 08) y
+  ATYP 03 pasa al estado nuevo `RESOLV` (el hueco que el esqueleto dejaba
+  entre `REQUEST_READ` y `CONNECTING`). `RESOLV` lee al cliente igual que
+  `CONNECTING` (`early_client_read`, extraída de `connecting_read`) y vuelve
+  por `on_block_ready` cuando el thread avisa.
+- `socksv5_block`: antes delegaba siempre en `stm_handler_block`, que hace
+  `abort()` si el estado actual no tiene `on_block_ready`. Ahora descarta
+  los avisos que no son del job en curso (conexión fuera de `RESOLV` o sin
+  job), que pueden llegar si el `struct socks5` volvió del pool con el mismo
+  fd.
+- `socks5_destroy`: si la conexión se libera con una resolución pendiente,
+  la abandona (`resolv_abandon`).
+- `request_connect`: si `socket()` falla el REP sale de `errno_to_rep`
+  (antes siempre 01).
+
 ## Warnings corregidos (gcc 14.2, `-std=c11 -pedantic -Wall -Wextra`)
 
 Con `-D_GNU_SOURCE` fuera de `CFLAGS` (solo `-D_POSIX_C_SOURCE=200809L`)

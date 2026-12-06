@@ -31,7 +31,7 @@ make test                                   # tests unitarios (admin, admin_pars
 test/e2e/smoke.sh bin/socks5d 1080              # humo: hello 05 01 00 → 05 00; 05 01 02 → 05 FF; SIGTERM → exit 0
 test/e2e/smoke.sh bin/socks5d 1080 "valgrind --leak-check=full --error-exitcode=1"
 test/e2e/etapa1.sh bin/socks5d 1080 [valgrind]  # proxy contra un origin local (python3 -m http.server)
-test/e2e/etapa2.sh bin/socks5d 1080 [valgrind]  # destinos IPv6 (origin en ::1); necesita loopback IPv6
+test/e2e/etapa2.sh bin/socks5d 1080 [valgrind]  # destinos IPv6 y FQDN (origin en ::1 y 127.0.0.1); necesita loopback IPv6
 test/e2e/etapa3.sh bin/socks5d 1080 [valgrind]  # autenticación usuario/contraseña (-u juan:1234) y usuarios en caliente
 test/e2e/etapa5.sh bin/socks5d 1080 [valgrind]  # protocolo de admin en :8080 (puerto + 7000) y bin/client
 make clean && make debug && make test       # tests unitarios con ASan/UBSan; después los scripts de nuevo

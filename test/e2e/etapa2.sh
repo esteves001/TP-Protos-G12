@@ -11,13 +11,19 @@
 #   ORIGIN_PORT  puerto del origin local          (default: puerto + 17000)
 #   ADMIN_PORT   puerto del protocolo de admin   (default: puerto + 7000)
 #
-# Necesita loopback IPv6 (::1): el origin escucha ahí.
+# Necesita loopback IPv6 (::1). El origin escucha en ::1 y en 127.0.0.1 en el
+# mismo puerto, así `localhost' llega sin importar el orden en que resuelva.
 #
 # Verifica:
 #   1. curl --socks5 a http://[::1]:puerto (ATYP 04)
 #   2. request ATYP 04 a mano: REP 00 con BND ::1 (ATYP 04) y el GET pasa
 #   3. ATYP 04 a un puerto cerrado -> REP 05 con BND 0.0.0.0:0
-#   4. SIGTERM -> el proxy termina con 0 (bajo valgrind: sin errores ni leaks)
+#   4. curl --socks5-hostname a http://localhost:puerto (ATYP 03)
+#   5. request ATYP 03 a mano (localhost): REP 00 y el GET pasa
+#   6. FQDN que no existe (.invalid, RFC 6761) -> REP 04 con BND 0.0.0.0:0
+#   7. FQDN + GET de a un byte: el thread de resolución y el parser
+#      toleran el request fragmentado
+#   8. SIGTERM -> el proxy termina con 0 (bajo valgrind: sin errores ni leaks)
 set -u
 
 BIN=${1:-bin/socks5d}
@@ -30,9 +36,10 @@ fail=0
 tmp=$(mktemp -d)
 proxy_pid=
 origin_pid=
+origin4_pid=
 
 cleanup() {
-    for p in $(jobs -p) $origin_pid $proxy_pid; do
+    for p in $(jobs -p) $origin_pid $origin4_pid $proxy_pid; do
         kill "$p" 2>/dev/null
     done
     wait 2>/dev/null
@@ -77,6 +84,9 @@ echo "hola-mundo" > "$tmp/www/index.txt"
 python3 -m http.server "$ORIGIN_PORT" --bind ::1 -d "$tmp/www" \
     >/dev/null 2>&1 &
 origin_pid=$!
+python3 -m http.server "$ORIGIN_PORT" --bind 127.0.0.1 -d "$tmp/www" \
+    >/dev/null 2>&1 &
+origin4_pid=$!
 
 # ---------------------------------------------------------------- proxy
 if [ "$MODE" = valgrind ]; then
@@ -89,6 +99,7 @@ fi
 proxy_pid=$!
 
 wait_port ::1 "$ORIGIN_PORT"   || { bad "el origin no levantó en [::1]:$ORIGIN_PORT (¿hay IPv6?)"; exit 1; }
+wait_port 127.0.0.1 "$ORIGIN_PORT" || { bad "el origin no levantó en 127.0.0.1:$ORIGIN_PORT"; exit 1; }
 wait_port 127.0.0.1 "$PORT"    || { bad "el proxy no levantó en $PORT"; exit 1; }
 echo "proxy pid $proxy_pid en :$PORT, origin en [::1]:$ORIGIN_PORT${MODE:+, $MODE}"
 
@@ -125,7 +136,54 @@ else
     bad "ATYP 04 a un puerto cerrado: esperaba 0500 0505000100000000 0000, llegó '$got'"
 fi
 
-# ---------------------------------------------------------------- 4. SIGTERM
+# ---------------------------------------------------------------- 4. curl FQDN
+got=$(curl -sS -m 10 --socks5-hostname "127.0.0.1:$PORT" "http://localhost:$ORIGIN_PORT/index.txt" 2>&1)
+if [ "$got" = "hola-mundo" ]; then
+    ok "curl --socks5-hostname a http://localhost:$ORIGIN_PORT"
+else
+    bad "curl --socks5-hostname a localhost: '$got'"
+fi
+
+# ---------------------------------------------------------------- 5. ATYP 03 a mano
+fqdn_bytes="\x05\x01\x00\x05\x01\x00\x03\x09localhost$(port_bytes "$ORIGIN_PORT")GET /index.txt HTTP/1.0\r\n\r\n"
+printf "$fqdn_bytes" | nc -N -w 10 127.0.0.1 "$PORT" > "$tmp/fqdn.out"
+head=$(head -c 6 "$tmp/fqdn.out" | hex)
+# 05 00 | 05 00 00 ATYP (01 o 04 según a qué dirección conectó)
+if [ "${head:0:10}" = "0500""050000" ] && grep -q "hola-mundo" "$tmp/fqdn.out"; then
+    ok "ATYP 03 (localhost): REP 00 y el GET pasa ($head)"
+else
+    bad "ATYP 03: cabecera '$head', cuerpo: $(tail -c 40 "$tmp/fqdn.out" | tr -d '\0\r')"
+fi
+
+# ---------------------------------------------------------------- 6. no resuelve
+name=no-existe.invalid
+got=$(printf "\x05\x01\x00\x05\x01\x00\x03\x$(printf %02x ${#name})$name\x00\x50" \
+      | nc -w 30 127.0.0.1 "$PORT" | hex)
+if [ "$got" = "05000504000100000000""0000" ]; then
+    ok "FQDN que no existe ($name): REP 04 con BND 0.0.0.0:0"
+else
+    bad "FQDN que no existe: esperaba 0500 0504000100000000 0000, llegó '$got'"
+fi
+
+# ---------------------------------------------------------------- 7. de a un byte
+send_slow() {
+    # un printf por byte, con pausa: cada recv del proxy trae uno solo.
+    # Se itera sobre el hex porque $(...) descartaría los bytes 0x00.
+    local h
+    for h in $(printf "$fqdn_bytes" | od -An -v -tx1); do
+        printf "\\x$h"
+        sleep 0.02
+    done
+}
+send_slow | nc -N -w 10 127.0.0.1 "$PORT" > "$tmp/slow.out"
+head=$(head -c 6 "$tmp/slow.out" | hex)
+if [ "${head:0:10}" = "0500""050000" ] && grep -q "hola-mundo" "$tmp/slow.out"; then
+    ok "FQDN + GET de a un byte ($head)"
+else
+    bad "FQDN de a un byte: cabecera '$head'"
+fi
+
+# ---------------------------------------------------------------- 8. SIGTERM
 proxy_alive || bad "el proxy murió durante las pruebas"
 kill -TERM "$proxy_pid"
 wait "$proxy_pid"; rc=$?

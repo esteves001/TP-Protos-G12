@@ -20,6 +20,7 @@
 #include "auth.h"
 #include "users.h"
 #include "request.h"
+#include "resolv.h"
 #include "buffer.h"
 #include "config.h"
 
@@ -100,15 +101,34 @@ enum socks_v5state {
      *
      * Transiciones:
      *   - REQUEST_READ  mientras el mensaje no esté completo
-     *   - CONNECTING    si el destino es IPv4 y el connect está en curso
+     *   - RESOLV        si el destino es un FQDN (ATYP 03)
+     *   - CONNECTING    si el destino es IPv4/IPv6 y el connect está en curso
      *   - REQUEST_WRITE si hay que responder un error (CMD/ATYP no
      *                   soportado, request inválido, connect fallido)
      *   - ERROR         ante cualquier error de IO
      */
     REQUEST_READ,
 
-    // TODO(etapa-2): RESOLV (getaddrinfo en un pthread) va acá, entre
-    // REQUEST_READ y CONNECTING.
+    /**
+     * resuelve el FQDN del request con getaddrinfo en un thread aparte
+     * (resolv.c). El thread avisa con selector_notify_block y se vuelve por
+     * on_block_ready.
+     *
+     * Intereses:
+     *     - OP_READ sobre client_fd mientras haya lugar en c2o y no haya
+     *                dado EOF (igual que CONNECTING: detecta un cliente que
+     *                se cae y guarda lo que mande por adelantado)
+     *
+     * Transiciones:
+     *   - RESOLV        mientras el thread no termine (o ante un aviso viejo)
+     *   - CONNECTING    si resolvió y el connect a la primera dirección está
+     *                   en curso
+     *   - REQUEST_WRITE si no resolvió (REP de gai_error_to_rep) o el
+     *                   connect falló de entrada
+     *   - ERROR         ante error de IO del cliente. Al liberar la conexión
+     *                   el job se abandona (resolv_abandon)
+     */
+    RESOLV,
 
     /**
      * espera que termine el connect no bloqueante al origin.
@@ -277,8 +297,13 @@ struct socks5 {
      * el registro de acceso (etapa 4). La clave no se guarda.
      */
     char                          username[AUTH_FIELD_MAX + 1];
-    // TODO(etapa-2): origin_domain y el addrinfo actual
-    // (origin_resolution_current) para iterar.
+    /**
+     * resolución en curso (estado RESOLV), NULL fuera de él. Si la conexión
+     * se libera con el job pendiente, socks5_destroy lo abandona.
+     */
+    struct resolv_job *resolv_job;
+    // TODO(etapa-2): el addrinfo actual (origin_resolution_current) para
+    // iterar.
 
     /** maquinas de estados */
     struct state_machine          stm;
@@ -397,6 +422,12 @@ socks5_destroy(struct socks5 *s) {
         // nada para hacer
     } else if(s->references == 1) {
         if(s != NULL) {
+            if (s->resolv_job != NULL) {
+                // se cierra mientras se resolvía: el thread lo libera si
+                // todavía no terminó, y no avisa
+                resolv_abandon(s->resolv_job);
+                s->resolv_job = NULL;
+            }
             active_remove(s);
             if(pool_size < max_pool) {
                 if(s->origin_resolution != NULL) {
@@ -840,6 +871,25 @@ fail:
     return request_reply_error(key, rep);
 }
 
+/**
+ * lanza la resolución del FQDN en otro thread y pasa a RESOLV. El aviso
+ * llega a client_fd (key->fd) con `s' como data.
+ */
+static unsigned request_resolv(struct selector_key *key) {
+    struct socks5     *s = ATTACHMENT(key);
+    struct request_st *d = &s->client.request;
+
+    s->resolv_job =
+        resolv_start(key->s, key->fd, s, d->request.dest_addr.fqdn, d->request.dest_port);
+    if (s->resolv_job == NULL) {
+        return request_reply_error(key, SOCKS5_REP_GENERAL_FAILURE);
+    }
+    if (SELECTOR_SUCCESS != selector_set_interest_key(key, connecting_client_interest(s))) {
+        return ERROR;
+    }
+    return RESOLV;
+}
+
 /** el request está completo (bien o mal): decide cómo seguir */
 static unsigned
 request_process(struct selector_key *key, const enum request_state st) {
@@ -864,8 +914,7 @@ request_process(struct selector_key *key, const enum request_state st) {
             s->origin_addr_len = sizeof(d->request.dest_addr.ipv6);
             return request_connect(key);
         case SOCKS5_ATYP_DOMAINNAME:
-            // TODO(etapa-2): FQDN con getaddrinfo en un pthread (estado
-            // RESOLV). Por ahora: tipo no soportado.
+            return request_resolv(key);
         default:
             return request_reply_error(key, SOCKS5_REP_ATYP_NOT_SUPPORTED);
     }
@@ -986,8 +1035,7 @@ connecting_write(struct selector_key *key) {
  * cerrado su lado (half-close); se recuerda para COPY. Un error de recv
  * (p. ej. ECONNRESET) sí: el cliente se fue y no tiene sentido seguir.
  */
-static unsigned
-connecting_read(struct selector_key *key) {
+static bool early_client_read(struct selector_key *key) {
     struct socks5 *s   = ATTACHMENT(key);
     buffer        *c2o = &s->read_buffer;
     size_t   count;
@@ -999,13 +1047,46 @@ connecting_read(struct selector_key *key) {
     } else if(n == 0) {
         s->client_eof = true;
     } else if(!io_retry(errno)) {
-        return ERROR;
+        return false;
     }
-    if(SELECTOR_SUCCESS != selector_set_interest_key(key,
-                                            connecting_client_interest(s))) {
-        return ERROR;
+    return SELECTOR_SUCCESS == selector_set_interest_key(key, connecting_client_interest(s));
+}
+
+static unsigned connecting_read(struct selector_key *key) {
+    return early_client_read(key) ? CONNECTING : ERROR;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// RESOLV
+////////////////////////////////////////////////////////////////////////////////
+
+/** client_fd legible mientras se resuelve: igual que en CONNECTING */
+static unsigned resolv_read(struct selector_key *key) {
+    return early_client_read(key) ? RESOLV : ERROR;
+}
+
+/**
+ * terminó la resolución (aviso del thread a client_fd). Si no resolvió se
+ * responde el REP del error; si resolvió se conecta a la primera dirección.
+ */
+static unsigned resolv_block(struct selector_key *key) {
+    struct socks5   *s   = ATTACHMENT(key);
+    struct addrinfo *res = NULL;
+    enum socks5_rep  rep = SOCKS5_REP_GENERAL_FAILURE;
+
+    if (!resolv_take(s->resolv_job, &res, &rep)) {
+        return RESOLV; // aviso viejo: el job todavía no terminó
     }
-    return CONNECTING;
+    s->resolv_job = NULL;
+    if (res == NULL) {
+        return request_reply_error(key, rep);
+    }
+    // la lista es de la conexión: la libera socks5_destroy
+    s->origin_resolution = res;
+    memcpy(&s->origin_addr, res->ai_addr, res->ai_addrlen);
+    s->origin_addr_len = res->ai_addrlen;
+    // TODO(etapa-2): si falla, probar la siguiente dirección (paso 5)
+    return request_connect(key);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1261,46 +1342,60 @@ closing_read(struct selector_key *key) {
 /** definición de handlers para cada estado */
 static const struct state_definition client_statbl[] = {
     {
-        .state            = HELLO_READ,
-        .on_arrival       = hello_read_init,
-        .on_departure     = hello_read_close,
-        .on_read_ready    = hello_read,
-    },{
-        .state            = HELLO_WRITE,
-        .on_write_ready   = hello_write,
-    },{
+        .state         = HELLO_READ,
+        .on_arrival    = hello_read_init,
+        .on_departure  = hello_read_close,
+        .on_read_ready = hello_read,
+    },
+    {
+        .state          = HELLO_WRITE,
+        .on_write_ready = hello_write,
+    },
+    {
         // sin on_arrival: se entra por auth_start (ver ahí por qué)
-        .state            = AUTH_READ,
-        .on_read_ready    = auth_read,
-    },{
-        .state            = AUTH_WRITE,
-        .on_write_ready   = auth_write,
-    },{
+        .state         = AUTH_READ,
+        .on_read_ready = auth_read,
+    },
+    {
+        .state          = AUTH_WRITE,
+        .on_write_ready = auth_write,
+    },
+    {
         // sin on_arrival: se entra por request_start (ver ahí por qué)
-        .state            = REQUEST_READ,
-        .on_read_ready    = request_read,
-    },{
-        .state            = CONNECTING,
-        .on_read_ready    = connecting_read,
-        .on_write_ready   = connecting_write,
-    },{
-        .state            = REQUEST_WRITE,
-        .on_write_ready   = request_write,
-    },{
+        .state         = REQUEST_READ,
+        .on_read_ready = request_read,
+    },
+    {
+        .state          = RESOLV,
+        .on_read_ready  = resolv_read,
+        .on_block_ready = resolv_block,
+    },
+    {
+        .state          = CONNECTING,
+        .on_read_ready  = connecting_read,
+        .on_write_ready = connecting_write,
+    },
+    {
+        .state          = REQUEST_WRITE,
+        .on_write_ready = request_write,
+    },
+    {
         // sin on_arrival: se entra por copy_start (ver ahí por qué)
-        .state            = COPY,
-        .on_read_ready    = copy_read,
-        .on_write_ready   = copy_write,
-    },{
+        .state          = COPY,
+        .on_read_ready  = copy_read,
+        .on_write_ready = copy_write,
+    },
+    {
         // sin on_arrival: se entra por closing_start (ver ahí por qué)
-        .state            = CLOSING,
-        .on_read_ready    = closing_read,
-    },{
-        .state            = DONE,
-    },{
-        .state            = ERROR,
-    }
-};
+        .state         = CLOSING,
+        .on_read_ready = closing_read,
+    },
+    {
+        .state = DONE,
+    },
+    {
+        .state = ERROR,
+    }};
 
 /**
  * Crea un nuevo `struct socks5' para `client_fd', tomándolo del pool si
@@ -1376,7 +1471,17 @@ socksv5_write(struct selector_key *key) {
 
 static void
 socksv5_block(struct selector_key *key) {
-    struct state_machine *stm   = &ATTACHMENT(key)->stm;
+    struct socks5        *s   = ATTACHMENT(key);
+    struct state_machine *stm = &s->stm;
+
+    // el selector garantiza fd y data, pero no que el aviso sea del job
+    // actual: si la conexión se liberó y su struct volvió del pool para el
+    // mismo fd, puede llegar el aviso de un job abandonado. Solo RESOLV
+    // espera avisos (stm_handler_block aborta en un estado sin
+    // on_block_ready) y resolv_take descarta los de un job no terminado.
+    if (RESOLV != stm_state(stm) || NULL == s->resolv_job) {
+        return;
+    }
     const enum socks_v5state st = stm_handler_block(stm, key);
 
     if(ERROR == st || DONE == st) {

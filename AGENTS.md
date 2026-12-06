@@ -60,7 +60,8 @@ https://claude.ai/artifact/QMrypgpZewyf7eTvTvWphU
 │   │   ├── socks5nio.c   struct socks5, fd_handler, tabla de estados, accept
 │   │   ├── hello.c       parser + marshall del hello (RFC 1928 §3)
 │   │   ├── auth.c        parser + marshall user/pass (RFC 1929)
-│   │   └── request.c     parser + marshall del request/reply, errno → REP
+│   │   ├── request.c     parser + marshall del request/reply, errno → REP
+│   │   └── resolv.c      getaddrinfo en un thread aparte, con aviso al selector
 │   ├── admin/            protocolo de administración
 │   │   ├── admin.c       servidor del protocolo de admin, sesión y contrato `admin_ops`
 │   │   └── admin_parser.c parser incremental de líneas del protocolo de admin
@@ -229,7 +230,7 @@ ejecuta `on_departure` del viejo y `on_arrival` del nuevo al saltar.
 | AUTH_READ | OP_READ client | se entra por `auth_start` (consume lo que ya está en `rb`); parser RFC 1929 (VER=**01**), `users_check`, guarda `username` | AUTH_WRITE; ERROR si mal formado |
 | AUTH_WRITE | OP_WRITE client | manda `01 STATUS` | REQUEST_READ si STATUS=00, CLOSING si no (RFC 1929 §2) |
 | REQUEST_READ | OP_READ client | parser request | RESOLV si ATYP=03, CONNECTING si 01/04 |
-| RESOLV | OP_NOOP (thread) | `getaddrinfo` en pthread, vuelve por `on_block_ready` | CONNECTING |
+| RESOLV | OP_READ client (como CONNECTING) | `getaddrinfo` en un thread (`resolv.c`), vuelve por `on_block_ready` | CONNECTING; REQUEST_WRITE si no resolvió (REP 04/01) |
 | CONNECTING | OP_WRITE origin, OP_READ client | `connect` no bloqueante, `SO_ERROR` + `getpeername`; si falla, próxima `addrinfo`. Lo que mande el cliente va a c2o; su EOF se recuerda para COPY | REQUEST_WRITE |
 | REQUEST_WRITE | OP_WRITE client | manda `05 REP ...` (REP=00 solo si conectó) | COPY si ok, CLOSING si no |
 | COPY | READ/WRITE ambos | túnel bidireccional con backpressure; error de IO en un lado (`copy_fail`) = ese lado muere, se le entrega al otro lo que quedaba en el buffer y se descarta lo que mande hasta su EOF (con plazo) | DONE |
@@ -251,13 +252,26 @@ Si un buffer está lleno, se deja de leer del lado que lo llena; TCP frena al em
 `recv` == 0 en un lado ⇒ cuando su buffer se vació, `shutdown(SHUT_WR)` del otro lado (half-close) y
 seguir copiando en la otra dirección. La conexión termina cuando ambas direcciones cerraron.
 
-### DNS en thread
+### DNS en thread (resolv.c)
 
-`REQUEST_READ` con ATYP=03 hace `pthread_create` con una copia del nombre y puerto. El thread hace
-`getaddrinfo(name, port, {ai_family=AF_UNSPEC, ai_socktype=SOCK_STREAM})`, guarda el resultado en
-`s->origin_resolution`, llama `selector_notify_block(selector, client_fd)` y termina (detached).
-El selector interrumpe su `pselect` por señal y llama `handle_block` → `on_block_ready` de RESOLV.
-El thread no toca nada más del `struct socks5`.
+`REQUEST_READ` con ATYP=03 llama `resolv_start(selector, client_fd, s, fqdn, port)`, que aloca un
+`struct resolv_job` (copia del nombre y del puerto) y lanza un thread detached con todas las señales
+bloqueadas. El thread hace `getaddrinfo(name, port, {AF_UNSPEC, SOCK_STREAM, IPPROTO_TCP,
+AI_NUMERICSERV})`, deja el resultado **en el job** y avisa con `selector_notify_block(selector, client_fd, s)`.
+El selector interrumpe su `pselect` por señal y llama `handle_block` → `on_block_ready` de RESOLV
+(`resolv_block`), que retira el resultado con `resolv_take` y conecta.
+
+- El thread **nunca toca el `struct socks5`**: `s` viaja solo como identificador para el selector.
+- Quién libera el job lo decide un mutex (`resolv.c`): si el thread termina primero, lo libera
+  `resolv_take` (o `resolv_abandon`); si la conexión se libera antes (error, sweep, apagado),
+  `socks5_destroy` llama `resolv_abandon` y lo libera el thread al terminar, **sin avisar**. Así el
+  thread nunca usa un selector ya destruido, y no hace falta retener una referencia a la conexión.
+- `socksv5_block` descarta avisos viejos: solo despacha si la conexión está en RESOLV con un job, y
+  `resolv_take` devuelve false si ese job todavía no terminó (el aviso era de un job abandonado y el
+  `struct socks5` volvió del pool con el mismo fd). Sin ese guard, `stm_handler_block` aborta en un
+  estado sin `on_block_ready`.
+- El FQDN pedido sigue en `s->client.request.request.dest_addr.fqdn` hasta `copy_start` (la unión
+  `client` se pisa en COPY): el log de acceso (etapa 4) tiene que leerlo antes, p. ej. al mandar el reply.
 
 ### Mapeo errno → REP (request.c)
 
@@ -470,10 +484,15 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
     mano con BND `::1`, REP 05 a puerto cerrado, SIGTERM), que falla con el código anterior.
   - [x] Paso 3: `errno_to_rep` suma `ENETDOWN` y `EAFNOSUPPORT` (03); `gai_error_to_rep` nuevo para RESOLV
     (tabla en §5). `request_test` pasa de 22 a 27 checks.
-  - Diseño de RESOLV acordado: el thread recibe un `struct resolv_job` propio (nombre, puerto, resultado,
-    error) y no toca el `struct socks5`; la conexión retiene una referencia (`references++`) mientras corre
-    el thread; si el plazo vence en RESOLV, el sweep marca la conexión como cancelada (no la cierra) y se
-    libera al llegar el aviso.
+  - [x] Paso 4: estado RESOLV con `resolv.{h,c}` (diseño en §5, "DNS en thread"). Cambió respecto de lo
+    planeado: sin referencia extra ni "cancelada" en el sweep; la propiedad del job la decide un mutex y
+    la conexión lo abandona al liberarse (el plan anterior dejaba un leak de la referencia y un
+    use-after-free del selector al apagar con un thread en curso). Conecta solo a la primera dirección
+    (iterar es el paso 5). `resolv_test` (4 checks, selector real), `etapa2.sh` suma FQDN (curl
+    `--socks5-hostname`, a mano, `.invalid` → REP 04, de a un byte; 8 casos) y el caso 11 de `etapa1.sh`
+    pasa a ATYP desconocido (05) → REP 08. Helgrind sobre `resolv_test`: sin carreras (solo el falso
+    positivo de glibc "exiting thread still holds 1 lock" en `pthread_kill`).
+    No se agregó `origin_domain` a `struct socks5`: el FQDN sigue disponible en el request (ver §5).
 - [x] Etapa 3 (cerrada 2026-12-05, rama `etapa-3-auth` → `main`): users + auth
   RFC 1929. Hito `curl --socks5 juan:1234@127.0.0.1:1080 ...` ok; `--socks5-hostname` queda para la etapa 2 (FQDN).
   - `users.{c,h}` (tabla de 64, contrato `admin_ops`), `auth.{c,h}` (parser + marshall, patrón `hello`),
@@ -532,7 +551,7 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   `CONFIG`/`SET` de `buffer_size` y `linger_timeout` en caliente, cliente `bin/client`, autenticación
   usuario/contraseña (RFC 1929) exigida cuando hay `-u`, usuarios en caliente por el admin (`USERS`, `ADDUSER`,
   `DELUSER`, `PASSWD`).
-- Qué no: FQDN (REP 08), timeout de connect y de inactividad (solo hay plazo tras un error), log,
+- Qué no: iterar las direcciones de un FQDN (solo prueba la primera), timeout de connect y de inactividad (solo hay plazo tras un error), log,
   métricas (y por eso `STATS` responde 503), informe.
 - Verificado en las dos arquitecturas (x86_64 y VM aarch64) al cierre de la Etapa 3; repetir al cerrar cada
   etapa (ver §7).
