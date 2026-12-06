@@ -287,6 +287,16 @@ Tabla de contenidos
       el límite de 10 segundos de RFC 1928 [RFC1928] sección 6.  Se
       aplica a los plazos que se fijen después del cambio.
 
+   connect_timeout
+      Segundos que el servidor espera la resolución del nombre de un
+      destino FQDN y, por separado, cada intento de conexión a una de sus
+      direcciones (o a la dirección IPv4/IPv6 pedida).  Si la resolución
+      no termina a tiempo responde REP 04; si un intento no termina a
+      tiempo prueba la próxima dirección y, si no quedan, responde REP 06.
+      Rango 1 a 60.  Valor inicial 10.  Como linger_timeout, se revisa una
+      vez por segundo y se aplica a los plazos que se fijen después del
+      cambio.
+
    Versiones futuras PUEDEN agregar claves.  Los clientes DEBEN ignorar
    las que no conocen al leer CONFIG.
 
@@ -341,6 +351,7 @@ Tabla de contenidos
       S: +OK
       S: buffer_size 4096
       S: linger_timeout 5
+      S: connect_timeout 10
       S: .
       C: SET buffer_size 8192
       S: +OK
@@ -387,6 +398,7 @@ Tabla de contenidos
       $ bin/client -a admin:secreto config
       buffer_size 4096
       linger_timeout 5
+      connect_timeout 10
       $ bin/client -a admin:secreto set buffer_size 70000
       -ERR 422 valor invalido o fuera de rango
       $ echo $?

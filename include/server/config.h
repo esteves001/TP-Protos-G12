@@ -15,6 +15,11 @@ enum config_key {
     CONFIG_BUFFER_SIZE,
     /** plazo para que el peer cierre tras un reply de error (segundos) */
     CONFIG_LINGER_TIMEOUT,
+    /**
+     * plazo para resolver el FQDN y para cada intento de connect al origin
+     * (segundos)
+     */
+    CONFIG_CONNECT_TIMEOUT,
 };
 
 enum config_status {

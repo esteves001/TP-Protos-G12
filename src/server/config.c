@@ -19,12 +19,20 @@ static struct config_def defs[] = {
         .min   = 1024,
         .max   = 65536,
         .value = 4096,
-    },{
+    },
+    {
         .key   = CONFIG_LINGER_TIMEOUT,
         .name  = "linger_timeout",
         .min   = 1,
         .max   = 9,
         .value = 5,
+    },
+    {
+        .key   = CONFIG_CONNECT_TIMEOUT,
+        .name  = "connect_timeout",
+        .min   = 1,
+        .max   = 60,
+        .value = 10,
     },
 };
 

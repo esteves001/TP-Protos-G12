@@ -306,6 +306,12 @@ struct socks5 {
      * el destino fue una IP literal (no hay otras para probar).
      */
     struct addrinfo *origin_resolution_current;
+    /**
+     * venció el plazo de RESOLV o del connect en curso. Lo marca
+     * socksv5_sweep antes de entregarle al estado su evento (block en
+     * RESOLV, write en CONNECTING), que lo atiende como un fallo.
+     */
+    bool timed_out;
 
     /** maquinas de estados */
     struct state_machine          stm;
@@ -397,6 +403,14 @@ static void
 linger_deadline(struct socks5 *s) {
     s->deadline = now_seconds()
                 + (time_t) config_get(CONFIG_LINGER_TIMEOUT);
+}
+
+/**
+ * plazo para resolver el FQDN o para el intento de connect en curso:
+ * connect_timeout (config). Lo atiende socksv5_sweep.
+ */
+static void connect_deadline(struct socks5 *s) {
+    s->deadline = now_seconds() + (time_t)config_get(CONFIG_CONNECT_TIMEOUT);
 }
 
 /** declaración forward: definida después de client_statbl */
@@ -900,10 +914,14 @@ static unsigned origin_connect(fd_selector sel, struct socks5 *s) {
                 selector_set_interest(sel, s->client_fd, connecting_client_interest(s))) {
                 return ERROR;
             }
+            connect_deadline(s); // un plazo por intento
             return CONNECTING;
         }
     } while (origin_next(s));
 
+    // sin plazo hasta que CLOSING fije el suyo: uno vencido de un intento
+    // anterior haría que el sweep cierre antes de mandar el reply
+    s->deadline = 0;
     return request_reply(sel, s->client_fd, d->wb, &d->status, errno_to_rep(err), NULL);
 }
 
@@ -920,6 +938,7 @@ static unsigned request_resolv(struct selector_key *key) {
     if (s->resolv_job == NULL) {
         return request_reply_error(key, SOCKS5_REP_GENERAL_FAILURE);
     }
+    connect_deadline(s);
     if (SELECTOR_SUCCESS != selector_set_interest_key(key, connecting_client_interest(s))) {
         return ERROR;
     }
@@ -1024,6 +1043,9 @@ request_read(struct selector_key *key) {
  * mientras el connect sigue en curso. Si el aviso fue espurio (no debería
  * pasar desde que selector_unregister_fd limpia los slave_*, pero no cuesta
  * nada verificarlo) getpeername da ENOTCONN y se sigue esperando.
+ *
+ * También la llama socksv5_sweep cuando vence el plazo del intento
+ * (s->timed_out): se toma como un connect fallido con ETIMEDOUT.
  */
 static unsigned
 connecting_write(struct selector_key *key) {
@@ -1032,7 +1054,10 @@ connecting_write(struct selector_key *key) {
 
     int       err = 0;
     socklen_t len = sizeof(err);
-    if(-1 == getsockopt(key->fd, SOL_SOCKET, SO_ERROR, &err, &len)) {
+    if (s->timed_out) {
+        s->timed_out = false;
+        err          = ETIMEDOUT;
+    } else if (-1 == getsockopt(key->fd, SOL_SOCKET, SO_ERROR, &err, &len)) {
         err = errno;
     }
     if(0 == err) {
@@ -1045,6 +1070,9 @@ connecting_write(struct selector_key *key) {
             err = errno;
         }
     }
+    // el intento terminó: su plazo ya no corre (origin_connect fija uno
+    // nuevo si se prueba otra dirección; CLOSING, el suyo)
+    s->deadline = 0;
     // origin_fd no tiene nada que hacer hasta COPY. Si el connect falló
     // queda registrado sin intereses y lo cierra socksv5_done.
     if(SELECTOR_SUCCESS != selector_set_interest_key(key, OP_NOOP)) {
@@ -1116,16 +1144,27 @@ static unsigned resolv_read(struct selector_key *key) {
 /**
  * terminó la resolución (aviso del thread a client_fd). Si no resolvió se
  * responde el REP del error; si resolvió se conecta a la primera dirección.
+ *
+ * También la llama socksv5_sweep cuando vence el plazo (s->timed_out): se
+ * abandona el job y se responde REP 04, como un EAI_AGAIN.
  */
 static unsigned resolv_block(struct selector_key *key) {
     struct socks5   *s   = ATTACHMENT(key);
     struct addrinfo *res = NULL;
     enum socks5_rep  rep = SOCKS5_REP_GENERAL_FAILURE;
 
+    if (s->timed_out) {
+        s->timed_out = false;
+        s->deadline  = 0;
+        resolv_abandon(s->resolv_job); // lo libera el thread al terminar
+        s->resolv_job = NULL;
+        return request_reply_error(key, SOCKS5_REP_HOST_UNREACHABLE);
+    }
     if (!resolv_take(s->resolv_job, &res, &rep)) {
         return RESOLV; // aviso viejo: el job todavía no terminó
     }
     s->resolv_job = NULL;
+    s->deadline   = 0; // origin_connect fija el del primer intento
     if (res == NULL) {
         return request_reply_error(key, rep);
     }
@@ -1574,12 +1613,31 @@ socksv5_sweep(fd_selector selector) {
         // socksv5_done saca a `s' de la lista (y puede devolverlo al pool)
         next = s->active_next;
         if(0 != s->deadline && now >= s->deadline) {
+            s->deadline             = 0;
             struct selector_key key = {
                 .s    = selector,
                 .fd   = s->client_fd,
                 .data = s,
             };
-            socksv5_done(&key);
+            // RESOLV y CONNECTING atienden su plazo con la máquina de
+            // estados: se les entrega su evento con timed_out marcado y
+            // deciden (próxima dirección, REP 04/06). Los handlers top level
+            // llaman a socksv5_done si el estado termina en DONE/ERROR.
+            switch (stm_state(&s->stm)) {
+                case RESOLV:
+                    s->timed_out = true;
+                    socksv5_block(&key);
+                    break;
+                case CONNECTING:
+                    s->timed_out = true;
+                    key.fd       = s->origin_fd;
+                    socksv5_write(&key);
+                    break;
+                default:
+                    // CLOSING o la espera tras copy_fail: se cierra
+                    socksv5_done(&key);
+                    break;
+            }
         }
     }
 }

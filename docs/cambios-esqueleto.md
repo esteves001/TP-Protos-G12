@@ -225,6 +225,12 @@ código de la cátedra:
 - `connecting_write`: si el connect falla y quedan direcciones, desregistra
   y cierra ese origin_fd y sigue con la próxima (consigna §3.4); antes
   respondía el error de la primera.
+- `socksv5_sweep`: antes cerraba toda conexión con plazo vencido. Ahora, en
+  `RESOLV` y `CONNECTING` (plazo `connect_timeout`, clave nueva de
+  `config.c`), marca `timed_out` y entrega el evento del estado
+  (`socksv5_block` / `socksv5_write`), que lo atiende como un fallo: REP 04
+  o próxima dirección / REP 06. Sin esto un destino que no contesta el SYN
+  dejaba la conexión colgada lo que tarde el kernel (~2 min en Linux).
 
 ## Warnings corregidos (gcc 14.2, `-std=c11 -pedantic -Wall -Wextra`)
 

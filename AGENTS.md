@@ -230,8 +230,8 @@ ejecuta `on_departure` del viejo y `on_arrival` del nuevo al saltar.
 | AUTH_READ | OP_READ client | se entra por `auth_start` (consume lo que ya está en `rb`); parser RFC 1929 (VER=**01**), `users_check`, guarda `username` | AUTH_WRITE; ERROR si mal formado |
 | AUTH_WRITE | OP_WRITE client | manda `01 STATUS` | REQUEST_READ si STATUS=00, CLOSING si no (RFC 1929 §2) |
 | REQUEST_READ | OP_READ client | parser request | RESOLV si ATYP=03, CONNECTING si 01/04 |
-| RESOLV | OP_READ client (como CONNECTING) | `getaddrinfo` en un thread (`resolv.c`), vuelve por `on_block_ready` | CONNECTING; REQUEST_WRITE si no resolvió (REP 04/01) |
-| CONNECTING | OP_WRITE origin, OP_READ client | `connect` no bloqueante, `SO_ERROR` + `getpeername`; si falla, próxima `addrinfo`. Lo que mande el cliente va a c2o; su EOF se recuerda para COPY | REQUEST_WRITE |
+| RESOLV | OP_READ client (como CONNECTING) | `getaddrinfo` en un thread (`resolv.c`), vuelve por `on_block_ready`. Plazo `connect_timeout` | CONNECTING; REQUEST_WRITE si no resolvió o venció el plazo (REP 04/01) |
+| CONNECTING | OP_WRITE origin, OP_READ client | `connect` no bloqueante, `SO_ERROR` + `getpeername`; si falla o vence su plazo (`connect_timeout`, uno por intento), próxima `addrinfo`. Lo que mande el cliente va a c2o; su EOF se recuerda para COPY | REQUEST_WRITE (REP 06 si venció el último intento) |
 | REQUEST_WRITE | OP_WRITE client | manda `05 REP ...` (REP=00 solo si conectó) | COPY si ok, CLOSING si no |
 | COPY | READ/WRITE ambos | túnel bidireccional con backpressure; error de IO en un lado (`copy_fail`) = ese lado muere, se le entrega al otro lo que quedaba en el buffer y se descarta lo que mande hasta su EOF (con plazo) | DONE |
 | CLOSING | OP_READ client | tras un reply de error (`05 FF` o REP≠00): `shutdown(SHUT_WR)` y descartar hasta el EOF del cliente, para cerrar con FIN y no RST. Plazo `linger_timeout` (config) | DONE |
@@ -294,18 +294,27 @@ El selector interrumpe su `pselect` por señal y llama `handle_block` → `on_bl
 Cada `struct socks5` tiene un `deadline` (segundos de `CLOCK_MONOTONIC`, 0 = sin plazo) y está en una lista
 de conexiones vivas (`active`, desde `socks5_new` hasta que se suelta la última referencia). `main.c` llama a
 `socksv5_sweep(selector)` después de cada `selector_select`; revisa la lista como mucho una vez por segundo y
-cierra con `socksv5_done` las conexiones con plazo vencido. El `select_timeout` es 1 s para que el sweep corra
-aunque no haya actividad. Hoy lo usan CLOSING y la espera del EOF del lado sano tras `copy_fail`
-(`linger_timeout` de la config, 5 por defecto y como mucho 9, así el cierre llega en ≤ 10 s; RFC 1928 §6 pide
-≤ 10 s tras un REP de error).
-Es el mecanismo a reusar para el timeout de connect (etapa 2) y los de inactividad (etapa 6).
+atiende las conexiones con plazo vencido. El `select_timeout` es 1 s para que el sweep corra aunque no haya
+actividad. Usos:
+
+- CLOSING y la espera del EOF del lado sano tras `copy_fail`: `linger_timeout` de la config (5 por defecto y
+  como mucho 9, así el cierre llega en ≤ 10 s; RFC 1928 §6 pide ≤ 10 s tras un REP de error). Vencido, el sweep
+  cierra con `socksv5_done`.
+- RESOLV y cada intento de connect en CONNECTING: `connect_timeout` (`connect_deadline`). Vencido, el sweep
+  **no cierra**: marca `s->timed_out` y le entrega al estado su evento (`socksv5_block` en RESOLV,
+  `socksv5_write` sobre origin_fd en CONNECTING). `resolv_block` abandona el job y responde REP 04;
+  `connecting_write` lo toma como un connect fallido con `ETIMEDOUT` (próxima dirección o REP 06). Así la
+  transición pasa por la `stm`, sin tocar `stm.c`. Al terminar cada intento (o al quedarse sin direcciones)
+  el plazo vuelve a 0, para que uno viejo no cierre la conexión antes de mandar el reply.
+
+Es el mecanismo a reusar para los timeouts de inactividad (etapa 6).
 
 ### Configuración en runtime (config.c)
 
-Tabla `defs[]` de claves con nombre, rango y valor: `buffer_size` (1024–65536, 4096) y `linger_timeout`
-(1–9 s, 5). `config_get(CONFIG_*)` lee, `config_set(nombre, valor)` valida (`CONFIG_UNKNOWN_KEY`,
-`CONFIG_OUT_OF_RANGE`) y `config_entry(i, ...)` recorre para `CONFIG`. Para agregar una clave (timeout de connect
-en la etapa 2, inactividad en la etapa 6) alcanza con un valor nuevo en `enum config_key` y una fila en `defs[]`:
+Tabla `defs[]` de claves con nombre, rango y valor: `buffer_size` (1024–65536, 4096), `linger_timeout`
+(1–9 s, 5) y `connect_timeout` (1–60 s, 10). `config_get(CONFIG_*)` lee, `config_set(nombre, valor)` valida (`CONFIG_UNKNOWN_KEY`,
+`CONFIG_OUT_OF_RANGE`) y `config_entry(i, ...)` recorre para `CONFIG`. Para agregar una clave (p. ej.
+inactividad en la etapa 6) alcanza con un valor nuevo en `enum config_key` y una fila en `defs[]`:
 el admin la lista y la deja cambiar sin tocarlo.
 
 `socks5_new` lee `buffer_size` al crear cada conexión: los dos buffers van al final de `struct socks5`
@@ -501,6 +510,13 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
     "una caída" solo ejercita la iteración si `localhost` resuelve primero a `::1` (en el contenedor sí, en
     la VM no: resuelve solo a 127.0.0.1); el script lo dice en la salida. Verificado también en la VM
     aarch64 (puerto 2080: en la VM suele haber un `socks5d` de prueba ocupando el 1080).
+  - [x] Paso 6: timeout de connect. Clave `connect_timeout` (1–60 s, 10): plazo para RESOLV y para cada
+    intento de connect; el sweep entrega el vencimiento como evento del estado (ver §5, "Plazos"). REP 04 si
+    vence la resolución, próxima dirección o REP 06 si vence un connect. `config_test` (+2), `admin_test`,
+    `etapa5.sh` (casos 7 y 22: tres claves) y `etapa2.sh` 14 casos: SET por el admin, REP 06 a ~2 s contra
+    un destino que no contesta (`listen(0)` con la cola llena), otro pedido se atiende mientras tanto (~20 ms),
+    FQDN cuya primera dirección no contesta conecta por la siguiente. Sin test: el plazo de RESOLV (no hay
+    forma confiable de hacer lento a `getaddrinfo` en un test).
 - [x] Etapa 3 (cerrada 2026-12-05, rama `etapa-3-auth` → `main`): users + auth
   RFC 1929. Hito `curl --socks5 juan:1234@127.0.0.1:1080 ...` ok; `--socks5-hostname` queda para la etapa 2 (FQDN).
   - `users.{c,h}` (tabla de 64, contrato `admin_ops`), `auth.{c,h}` (parser + marshall, patrón `hello`),
@@ -556,10 +572,10 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
 - Qué funciona: proxy SOCKS5 sin autenticación hacia destinos IPv4 e IPv6 literales (probado con HTTP, HTTPS y keep-alive;
   sirve para cualquier TCP), conexiones persistentes, backpressure, errores REP 05/07/08, cierre con FIN tras
   un reply de error, plazos por conexión, protocolo de admin en `127.0.0.1:8080` (`-L`, `-P`, `-a`),
-  `CONFIG`/`SET` de `buffer_size` y `linger_timeout` en caliente, cliente `bin/client`, autenticación
+  `CONFIG`/`SET` de `buffer_size`, `linger_timeout` y `connect_timeout` en caliente, cliente `bin/client`, autenticación
   usuario/contraseña (RFC 1929) exigida cuando hay `-u`, usuarios en caliente por el admin (`USERS`, `ADDUSER`,
   `DELUSER`, `PASSWD`).
-- Qué no: timeout de connect y de inactividad (solo hay plazo tras un error), log,
+- Qué no: timeouts de inactividad (hay plazo tras un error y para resolver/conectar), escucha IPv6, log,
   métricas (y por eso `STATS` responde 503), informe.
 - Verificado en las dos arquitecturas (x86_64 y VM aarch64) al cierre de la Etapa 3; repetir al cerrar cada
   etapa (ver §7).

@@ -10,6 +10,11 @@
 # Variables de entorno opcionales:
 #   ORIGIN_PORT  puerto del origin local          (default: puerto + 17000)
 #   ORIGIN4_PORT puerto del origin solo IPv4      (default: ORIGIN_PORT + 1)
+#   CLIENT       cliente de admin                 (default: bin/client junto a BIN)
+#
+# Para los casos de timeout se usan destinos que no contestan el SYN: un
+# socket en listen(0) cuya cola se llena y nunca se acepta (Linux descarta
+# los SYN siguientes). connect_timeout se baja a 2 s por el admin.
 #   ADMIN_PORT   puerto del protocolo de admin   (default: puerto + 7000)
 #
 # Necesita loopback IPv6 (::1). El origin escucha en ::1 y en 127.0.0.1 en el
@@ -29,7 +34,14 @@
 #      dice la salida) el proxy tiene que fallar ahí y conectar por IPv4; si
 #      resuelve solo a 127.0.0.1 el caso pasa sin ejercitar la iteración.
 #   9. FQDN cuyas direcciones fallan todas -> REP 05 con BND 0.0.0.0:0
-#  10. SIGTERM -> el proxy termina con 0 (bajo valgrind: sin errores ni leaks)
+#  10. SET connect_timeout 2 por el admin
+#  11. IPv4 a un destino que no contesta -> REP 06 en ~connect_timeout
+#  12. mientras ese connect espera, el proxy atiende otro pedido al instante
+#  13. FQDN cuya primera dirección no contesta: vence su plazo y conecta por
+#      la siguiente. `localhost' a un puerto que en ::1 no contesta y en
+#      127.0.0.1 tiene el origin; como en el caso 8, solo ejercita la
+#      iteración si `localhost' resuelve primero a ::1.
+#  14. SIGTERM -> el proxy termina con 0 (bajo valgrind: sin errores ni leaks)
 set -u
 
 BIN=${1:-bin/socks5d}
@@ -37,6 +49,9 @@ PORT=${2:-1080}
 MODE=${3:-}
 ORIGIN_PORT=${ORIGIN_PORT:-$((PORT + 17000))}
 ORIGIN4_PORT=${ORIGIN4_PORT:-$((ORIGIN_PORT + 1))}
+BLACKHOLE_PORT=$((ORIGIN_PORT + 2))   # no contesta en 127.0.0.1
+HALF_PORT=$((ORIGIN_PORT + 3))        # no contesta en ::1, origin en 127.0.0.1
+CLIENT=${CLIENT:-$(dirname "$BIN")/client}
 ADMIN_PORT=${ADMIN_PORT:-$((PORT + 7000))}
 
 fail=0
@@ -45,9 +60,11 @@ proxy_pid=
 origin_pid=
 origin4_pid=
 only4_pid=
+blackhole_pid=
+half_pid=
 
 cleanup() {
-    for p in $(jobs -p) $origin_pid $origin4_pid $only4_pid $proxy_pid; do
+    for p in $(jobs -p) $origin_pid $origin4_pid $only4_pid $blackhole_pid $half_pid $proxy_pid; do
         kill "$p" 2>/dev/null
     done
     wait 2>/dev/null
@@ -82,6 +99,32 @@ hex() {
     od -An -tx1 | tr -d ' \n'
 }
 
+# milisegundos de un reloj monotónico
+now_ms() {
+    python3 -c 'import time; print(int(time.monotonic() * 1000))'
+}
+
+# blackhole puerto dir...: escucha en cada dirección con listen(0) y llena la
+# cola con conexiones que nunca se aceptan; los SYN siguientes se descartan
+blackhole() {
+    python3 - "$@" <<'PY' &
+import socket, sys, time
+port, keep = int(sys.argv[1]), []
+for a in sys.argv[2:]:
+    fam = socket.AF_INET6 if ":" in a else socket.AF_INET
+    l = socket.socket(fam)
+    l.bind((a, port))
+    l.listen(0)
+    keep.append(l)
+    for _ in range(4):
+        c = socket.socket(fam)
+        c.setblocking(False)
+        c.connect_ex((a, port))
+        keep.append(c)
+time.sleep(3600)
+PY
+}
+
 # ::1 en DST.ADDR (16 bytes)
 IPV6_LOOPBACK='\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01'
 
@@ -99,20 +142,28 @@ origin4_pid=$!
 python3 -m http.server "$ORIGIN4_PORT" --bind 127.0.0.1 -d "$tmp/www" \
     >/dev/null 2>&1 &
 only4_pid=$!
+# para los timeouts: en ::1:HALF_PORT no contesta nadie, en 127.0.0.1 el origin
+blackhole "$BLACKHOLE_PORT" 127.0.0.1
+blackhole_pid=$!
+blackhole "$HALF_PORT" ::1
+half_pid=$!
+python3 -m http.server "$HALF_PORT" --bind 127.0.0.1 -d "$tmp/www" \
+    >/dev/null 2>&1 &
 
 # ---------------------------------------------------------------- proxy
 if [ "$MODE" = valgrind ]; then
     valgrind --leak-check=full --show-leak-kinds=all --error-exitcode=1 \
         --log-file="$tmp/valgrind.log" \
-        "$BIN" -l 127.0.0.1 -p "$PORT" -P "$ADMIN_PORT" >"$tmp/proxy.out" 2>"$tmp/proxy.err" &
+        "$BIN" -l 127.0.0.1 -p "$PORT" -P "$ADMIN_PORT" -a admin:secreto >"$tmp/proxy.out" 2>"$tmp/proxy.err" &
 else
-    "$BIN" -l 127.0.0.1 -p "$PORT" -P "$ADMIN_PORT" >"$tmp/proxy.out" 2>"$tmp/proxy.err" &
+    "$BIN" -l 127.0.0.1 -p "$PORT" -P "$ADMIN_PORT" -a admin:secreto >"$tmp/proxy.out" 2>"$tmp/proxy.err" &
 fi
 proxy_pid=$!
 
 wait_port ::1 "$ORIGIN_PORT"   || { bad "el origin no levantó en [::1]:$ORIGIN_PORT (¿hay IPv6?)"; exit 1; }
 wait_port 127.0.0.1 "$ORIGIN_PORT" || { bad "el origin no levantó en 127.0.0.1:$ORIGIN_PORT"; exit 1; }
 wait_port 127.0.0.1 "$ORIGIN4_PORT" || { bad "el origin no levantó en 127.0.0.1:$ORIGIN4_PORT"; exit 1; }
+wait_port 127.0.0.1 "$HALF_PORT"    || { bad "el origin no levantó en 127.0.0.1:$HALF_PORT"; exit 1; }
 wait_port 127.0.0.1 "$PORT"    || { bad "el proxy no levantó en $PORT"; exit 1; }
 echo "proxy pid $proxy_pid en :$PORT, origin en [::1]:$ORIGIN_PORT${MODE:+, $MODE}"
 
@@ -221,7 +272,56 @@ else
     bad "FQDN con todas sus direcciones caídas: esperaba 0500 0505000100000000 0000, llegó '$got'"
 fi
 
-# ---------------------------------------------------------------- 10. SIGTERM
+# ---------------------------------------------------------------- 10. connect_timeout
+got=$("$CLIENT" -P "$ADMIN_PORT" -a admin:secreto set connect_timeout 2 2>&1); rc=$?
+if [ $rc -eq 0 ]; then
+    ok "SET connect_timeout 2 por el admin"
+else
+    bad "SET connect_timeout 2: rc=$rc '$got'"
+fi
+
+# ---------------------------------------------------------------- 11. REP 06
+t0=$(now_ms)
+printf "\x05\x01\x00\x05\x01\x00\x01\x7f\x00\x00\x01$(port_bytes "$BLACKHOLE_PORT")" \
+    | nc -w 15 127.0.0.1 "$PORT" > "$tmp/timeout.out" &
+timeout_pid=$!
+
+# ---------------------------------------------------------------- 12. no bloquea
+sleep 0.3                           # que el connect de arriba ya esté en curso
+t1=$(now_ms)
+got=$(curl -sS -m 10 $SOCKS "http://127.0.0.1:$ORIGIN_PORT/index.txt" 2>&1)
+dt=$(( $(now_ms) - t1 ))
+if [ "$got" = "hola-mundo" ] && [ "$dt" -lt 1000 ]; then
+    ok "con un connect esperando su plazo, otro pedido se atiende en ${dt} ms"
+else
+    bad "otro pedido mientras un connect espera: '$got' en ${dt} ms"
+fi
+
+wait "$timeout_pid"
+dt=$(( $(now_ms) - t0 ))
+got=$(hex < "$tmp/timeout.out")
+if [ "$got" = "05000506000100000000""0000" ] && [ "$dt" -ge 1000 ] && [ "$dt" -le 4500 ]; then
+    ok "destino que no contesta: REP 06 a los ${dt} ms (connect_timeout 2 s)"
+else
+    bad "destino que no contesta: esperaba 0500 0506000100000000 0000 en 1-4,5 s, llegó '$got' a los ${dt} ms"
+fi
+
+# ---------------------------------------------------------------- 13. plazo + siguiente
+if [ "${order%% *}" = "::1" ]; then
+    why="localhost -> $order: vence ::1 y conecta por 127.0.0.1"
+else
+    why="localhost -> $order: no ejercita la iteración en esta máquina"
+fi
+t0=$(now_ms)
+got=$(curl -sS -m 15 --socks5-hostname "127.0.0.1:$PORT" "http://localhost:$HALF_PORT/index.txt" 2>&1)
+dt=$(( $(now_ms) - t0 ))
+if [ "$got" = "hola-mundo" ]; then
+    ok "FQDN cuya primera dirección no contesta, en ${dt} ms ($why)"
+else
+    bad "FQDN cuya primera dirección no contesta ($why): '$got' en ${dt} ms"
+fi
+
+# ---------------------------------------------------------------- 14. SIGTERM
 proxy_alive || bad "el proxy murió durante las pruebas"
 kill -TERM "$proxy_pid"
 wait "$proxy_pid"; rc=$?
