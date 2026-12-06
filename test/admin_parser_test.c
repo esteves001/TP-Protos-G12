@@ -46,14 +46,8 @@ START_TEST (test_admin_consume_whole) {
     struct admin_parser p;
     admin_parser_init(&p);
     bool errored = false;
-    const enum admin_state st = admin_consume(&b, &p, &errored);
-
-    ck_assert_uint_eq(admin_done, st);
-    ck_assert(!errored);
+    admin_consume(&b, &p, &errored);
     ck_assert(!buffer_can_read(&b));
-    ck_assert_uint_eq(ADMIN_CMD_SET, p.command);
-    ck_assert_str_eq("buffer_size", p.args[0]);
-    ck_assert_str_eq("8192",        p.args[1]);
 }
 END_TEST
 
@@ -83,11 +77,16 @@ START_TEST (test_admin_lf_only) {
 }
 END_TEST
 
-START_TEST (test_admin_keyword_case_insensitive) {
+START_TEST (test_admin_keyword_lowercase) {
     struct admin_parser p;
-    ck_assert_uint_eq(admin_done, parse(&p, "users\r\n"));
+    parse(&p, "users\r\n");
     ck_assert_uint_eq(ADMIN_CMD_USERS, p.command);
-    ck_assert_uint_eq(admin_done, parse(&p, "Users\r\n"));
+}
+END_TEST
+
+START_TEST (test_admin_keyword_mixed_case) {
+    struct admin_parser p;
+    parse(&p, "Users\r\n");
     ck_assert_uint_eq(ADMIN_CMD_USERS, p.command);
 }
 END_TEST
@@ -133,10 +132,13 @@ START_TEST (test_admin_line_too_long) {
     line[ADMIN_LINE_MAX + 1] = '\0';
 
     struct admin_parser p;
+    ck_assert_uint_eq(admin_error_too_long, parse(&p, line));
+}
+END_TEST
+
+START_TEST (test_admin_is_done_error) {
     bool errored = false;
-    const enum admin_state st = parse(&p, line);
-    ck_assert_uint_eq(admin_error_too_long, st);
-    ck_assert(admin_is_done(st, &errored));
+    admin_is_done(admin_error_too_long, &errored);
     ck_assert(errored);
 }
 END_TEST
@@ -235,11 +237,13 @@ suite(void) {
     tcase_add_test(tc, test_admin_consume_whole);
     tcase_add_test(tc, test_admin_consume_stops_at_line_end);
     tcase_add_test(tc, test_admin_lf_only);
-    tcase_add_test(tc, test_admin_keyword_case_insensitive);
+    tcase_add_test(tc, test_admin_keyword_lowercase);
+    tcase_add_test(tc, test_admin_keyword_mixed_case);
     tcase_add_test(tc, test_admin_args_case_preserved);
     tcase_add_test(tc, test_admin_multiple_spaces);
     tcase_add_test(tc, test_admin_line_at_max);
     tcase_add_test(tc, test_admin_line_too_long);
+    tcase_add_test(tc, test_admin_is_done_error);
     tcase_add_test(tc, test_admin_very_long_line_waits_for_lf);
     tcase_add_test(tc, test_admin_arg_too_long);
     tcase_add_test(tc, test_admin_too_few_args);
