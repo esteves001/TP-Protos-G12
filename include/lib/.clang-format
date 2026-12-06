@@ -1,0 +1,3 @@
+# Esqueleto de la cátedra: no se reformatea (comparable con docs/patches/).
+DisableFormat: true
+SortIncludes: Never

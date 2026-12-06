@@ -3,7 +3,7 @@
 #             usuario/contraseña, RFC 1929) contra un origin HTTP local.
 #             El proxy arranca con -u juan:1234, así que exige el método 02.
 #
-# Uso: test/etapa3.sh [bin/socks5d] [puerto] [valgrind]
+# Uso: test/e2e/etapa3.sh [bin/socks5d] [puerto] [valgrind]
 #
 #   valgrind  corre el proxy bajo `valgrind --leak-check=full
 #             --error-exitcode=1`.
