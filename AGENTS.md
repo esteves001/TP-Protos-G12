@@ -64,15 +64,15 @@ https://claude.ai/artifact/QMrypgpZewyf7eTvTvWphU
 │   ├── config.c/h        configuración en runtime (tabla de claves con rango)
 │   ├── admin_parser.c/h  parser incremental de líneas del protocolo de admin
 │   ├── admin.c/h         servidor del protocolo de admin, sesión y contrato `admin_ops`
-│   ├── auth.c/h          parser + marshall user/pass (RFC 1929)        [pendiente, etapa 3]
-│   ├── users.c/h         tabla de usuarios mutable en runtime          [pendiente, etapa 3]
+│   ├── auth.c/h          parser + marshall user/pass (RFC 1929)
+│   ├── users.c/h         tabla de usuarios mutable en runtime (64, contrato admin_ops)
 │   ├── metrics.c/h       contadores                                    [pendiente, etapa 4]
 │   └── log.c/h           registro de acceso                            [pendiente, etapa 4]
 ├── client/
 │   └── client.c          cliente del protocolo de admin (bin/client, I/O bloqueante)
-├── test/                 *_test.c (libcheck: admin, admin_parser, buffer, config, hello, netutils, parser,
-│                         parser_utils, request, selector, stm), tests.h (helpers cátedra), smoke.sh,
-│                         etapa1.sh, etapa5.sh; stress [etapa 6]
+├── test/                 *_test.c (libcheck: admin, admin_parser, auth, buffer, config, hello, netutils,
+│                         parser, parser_utils, request, selector, stm, users), tests.h (helpers cátedra),
+│                         smoke.sh, etapa1.sh, etapa3.sh, etapa5.sh; stress [etapa 6]
 ├── docs/
 │   ├── protocolo-admin.txt   especificación del protocolo de admin (estilo RFC, versión 1)
 │   ├── informe.pdf                                                     [pendiente, etapa 7]
@@ -100,6 +100,7 @@ ulimit -n 4096
 ./bin/client -P 8080 -a admin:secreto set buffer_size 8192
 test/smoke.sh bin/socks5d 1080 [valgrind]   # humo: hello 05 01 00 → 05 00, 05 01 02 → 05 FF, SIGTERM → 0
 test/etapa1.sh bin/socks5d 1080 [valgrind]  # proxy contra origin local: 200 MB + RSS, REP 05/07/08, de a un byte, concurrencia
+test/etapa3.sh bin/socks5d 1080 [valgrind]  # auth RFC 1929 con -u juan:1234: hello exige 02, 01 00/01 01, curl user:pass@, usuarios en caliente
 test/etapa5.sh bin/socks5d 1080 [valgrind]  # admin en :8080 (puerto + 7000): AUTH, códigos, CONFIG/SET, pipelining, cliente
 
 # probar a mano
@@ -113,11 +114,11 @@ valgrind --leak-check=full --show-leak-kinds=all ./bin/socks5d
 
 Entorno de referencia: VM Ubuntu 26.04 LTS, **aarch64**, gcc 15.2.0, GNU Make 4.4.1, valgrind 3.26.0, check 0.15.2.
 Dependencias: `build-essential git valgrind check pkg-config curl netcat-openbsd iperf3 xxd python3`
-(`python3` solo para `test/etapa1.sh` y `test/etapa5.sh`: origin HTTP local y clientes de prueba).
+(`python3` solo para `test/etapa1.sh`, `test/etapa3.sh` y `test/etapa5.sh`: origin HTTP local y clientes de prueba).
 El desarrollo se hace por SSH remoto sobre la VM; macOS no es target (faltan `MSG_NOSIGNAL`, etc.).
 
 - `make test` necesita libcheck (`check` + `pkg-config`); sin eso el link falla.
-- Cada verificación (`make test`, `smoke.sh`, `etapa1.sh`, `etapa5.sh`) se corre en tres variantes: normal, bajo valgrind
+- Cada verificación (`make test`, `smoke.sh`, `etapa1.sh`, `etapa3.sh`, `etapa5.sh`) se corre en tres variantes: normal, bajo valgrind
   (0 errores, sin leaks) y con ASan/UBSan (`make clean && make debug && make test`). `make test` bajo valgrind:
   `valgrind --leak-check=full --error-exitcode=1 bin/test/foo_test` por suite (valgrind sigue los `fork` de libcheck).
 - `make debug` requiere `make clean` antes: los `.o` de `make` no llevan ASan/UBSan y se mezclarían
@@ -127,6 +128,62 @@ El desarrollo se hace por SSH remoto sobre la VM; macOS no es target (faltan `MS
   Flujo: `make clean && make debug && make test`.
 - El `ulimit -n` de la VM es **524288**. El stress test tiene que dejar registrado con qué límite se corrió,
   y probarse también con `ulimit -n 1024` y `ulimit -n 4096` (el techo de `FD_SETSIZE` es 1024, ver §7).
+
+### Verificación de una etapa en la VM (para un agente que corre ahí)
+
+Secuencia completa, en este orden, desde la raíz del repo y en la rama a verificar. Cada comando se corre
+entero y se analiza su salida antes de pasar al siguiente. Si uno falla, anotar la salida completa del
+fallo y seguir con el resto: el informe final tiene que decir qué pasó y qué no.
+
+```sh
+make clean && make                                   # 1
+make test                                            # 2
+test/smoke.sh  bin/socks5d 1080                      # 3
+test/etapa1.sh bin/socks5d 1080                      # 4  (~30 s, baja 200 MB)
+test/etapa3.sh bin/socks5d 1080                      # 5  (~10 s, el caso 18 espera 5 s a propósito)
+test/etapa5.sh bin/socks5d 1080                      # 6
+test/etapa3.sh bin/socks5d 1080 valgrind             # 7  (2-3× más lento)
+test/etapa5.sh bin/socks5d 1080 valgrind             # 8
+for t in bin/test/*_test; do valgrind -q --leak-check=full --error-exitcode=1 $t | tail -1; done   # 9
+make clean && make debug && make test                # 10 ASan/UBSan
+test/etapa3.sh bin/socks5d 1080                      # 11 bajo ASan/UBSan
+test/etapa5.sh bin/socks5d 1080                      # 12 bajo ASan/UBSan
+make clean
+```
+
+Salida esperada:
+
+| # | Qué mirar | Esperado |
+|---|---|---|
+| 1, 10 | líneas con `warning:` o `error:` | ninguna |
+| 2, 10 | una línea `100%: Checks: N, Failures: 0, Errors: 0` por suite | 13 suites: admin_parser 23, admin 34, auth 22, buffer 1, config 18, hello 7, netutils 2, parser 1, parser_utils 1, request 22, selector 7, stm 1, users 34 |
+| 3 | líneas `ok` / `FAIL` | 5 `ok`, 0 `FAIL`; `SIGTERM: exit code 0` |
+| 4 | última línea | `== etapa1: todo ok` (16 `ok`; el caso `http://1.1.1.1` se salta sin internet) |
+| 5, 11 | última línea | `== etapa3: todo ok` (21 `ok`) |
+| 6, 12 | última línea | `== etapa5: todo ok` (26 `ok`) |
+| 7, 8 | antes del `todo ok` | `valgrind: All heap blocks were freed -- no leaks are possible` y `valgrind: ERROR SUMMARY: 0 errors from 0 contexts` |
+| 9 | una línea por suite | `100%: ...` sin ninguna línea `==PID==` de valgrind en medio |
+| 11, 12 | sección `--- stderr del proxy:` al final | ausente o vacía. `AddressSanitizer`, `LeakSanitizer` o `runtime error:` = falla |
+
+Cómo clasificar una falla:
+
+- `el origin no levantó` → falta `python3`. Entorno, no código.
+- `el proxy no levantó` / `el admin no levantó` → puerto ocupado. Los scripts usan `puerto`, `puerto+7000` (admin)
+  y `puerto+17000` (origin); con `1080` el admin cae en `8080`. Reintentar con otro puerto base
+  (`test/etapa3.sh bin/socks5d 2080`). Entorno, no código.
+- `make test` no linkea (`cannot find -lcheck`) → falta `check` o `pkg-config`. Entorno.
+- `FAIL` en un caso con el proxy vivo → bug de código o del script. Guardar la línea `FAIL` completa (trae lo
+  que llegó vs. lo esperado) y la sección `--- stderr del proxy:`.
+- `SIGTERM: exit code` ≠ 0 bajo valgrind → leak o error de memoria; el script imprime las líneas `definitely
+  lost` / `ERROR SUMMARY` y el log completo.
+- `100%` con `Checks` distinto de la tabla → se agregaron o perdieron tests; no es falla pero hay que
+  actualizar esta tabla y §9.
+- Un `FAIL` que no se repite al correr de nuevo → anotarlo igual como intermitente, con la salida. No
+  "arreglar" el test para que pase.
+
+Al terminar, reportar: arquitectura (`uname -m`), versiones (`gcc --version | head -1`, `valgrind --version`),
+`ulimit -n`, y por cada uno de los 12 pasos: ok / falla con la evidencia. Si todo pasó, actualizar en §9 la
+línea "Verificado ..." de la etapa correspondiente con la arquitectura, la fecha y las versiones.
 
 ## 5. Arquitectura (lo que hay que tener en la cabeza para tocar cualquier cosa)
 
@@ -155,9 +212,9 @@ ejecuta `on_departure` del viejo y `on_arrival` del nuevo al saltar.
 | Estado | Interés | Qué hace | Siguiente |
 |---|---|---|---|
 | HELLO_READ | OP_READ client | parser hello | HELLO_WRITE |
-| HELLO_WRITE | OP_WRITE client | manda `05 METHOD` | AUTH_READ si METHOD=02, REQUEST_READ si 00, CLOSING si FF |
-| AUTH_READ | OP_READ client | parser RFC 1929 (VER=**01**) | AUTH_WRITE |
-| AUTH_WRITE | OP_WRITE client | manda `01 STATUS` | REQUEST_READ si ok, ERROR si no |
+| HELLO_WRITE | OP_WRITE client | manda `05 METHOD`. METHOD = 02 si hay usuarios cargados y el cliente lo ofreció, 00 si no hay usuarios y lo ofreció, FF si no | AUTH_READ si METHOD=02, REQUEST_READ si 00, CLOSING si FF |
+| AUTH_READ | OP_READ client | se entra por `auth_start` (consume lo que ya está en `rb`); parser RFC 1929 (VER=**01**), `users_check`, guarda `username` | AUTH_WRITE; ERROR si mal formado |
+| AUTH_WRITE | OP_WRITE client | manda `01 STATUS` | REQUEST_READ si STATUS=00, CLOSING si no (RFC 1929 §2) |
 | REQUEST_READ | OP_READ client | parser request | RESOLV si ATYP=03, CONNECTING si 01/04 |
 | RESOLV | OP_NOOP (thread) | `getaddrinfo` en pthread, vuelve por `on_block_ready` | CONNECTING |
 | CONNECTING | OP_WRITE origin, OP_READ client | `connect` no bloqueante, `SO_ERROR` + `getpeername`; si falla, próxima `addrinfo`. Lo que mande el cliente va a c2o; su EOF se recuerda para COPY | REQUEST_WRITE |
@@ -256,6 +313,13 @@ Especificación completa en `docs/protocolo-admin.txt`. Texto por líneas (CRLF 
   estructura `admin_ops` de `main.c` con sus funciones. `STATS` debe incluir `historic_connections`,
   `current_connections` y `bytes_transferred` (consigna §1.6).
 
+### Usuarios (users.c)
+
+Tabla fija de `USERS_MAX` (64) entradas, compacta (borrar mueve la última al hueco), nombre y clave de 1..255
+bytes en texto plano. `users_check(name, len, pass, len)` compara octetos con largo (RFC 1929 §2), no C strings; `users_add/del/passwd/at` tienen las firmas
+del contrato `admin_ops` y `main.c` las cablea. `users_count()` decide la política del hello. Los cambios
+aplican a conexiones nuevas; las ya autenticadas no vuelven a consultar la tabla.
+
 ### Estado compartido sin locks
 
 Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde el thread del selector
@@ -311,7 +375,8 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
 - `handle_block_notifications` busca la conexión solo por número de fd: si el fd se cerró y se reusó
   mientras corría `getaddrinfo`, el aviso del thread le llega a otra conexión. **Pendiente**: resolverlo antes
   de implementar RESOLV (Etapa 2).
-- `hello_process` solo acepta método `0x00`; hay que extenderlo para `0x02` según haya usuarios configurados.
+- `hello_process` solo aceptaba método `0x00`. **Corregido** en la Etapa 3: `on_hello_method` exige `0x02` si
+  hay usuarios cargados y `0x00` si no.
 - `socksv5_passive_accept`: si `accept` falla con `EMFILE`/`ENFILE`, la conexión queda en el backlog, el fd
   pasivo sigue listo y el loop queda al 100 % de CPU. **Pendiente** (etapa 6, aparece con `ulimit -n 1024`):
   pasar el fd pasivo a `OP_NOOP` y volver a `OP_READ` al liberar una conexión.
@@ -325,8 +390,9 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
 - Siguen pendientes: `-N` en `args.c`, la escucha IPv6, el aviso de DNS a la conexión equivocada y `EMFILE` en `accept`
   (también en `admin_passive_accept`, mismo arreglo).
 - La VM de referencia es aarch64, pero la cátedra probablemente corrija en **x86_64**. Antes de la entrega hay
-  que correr `make test`, `test/smoke.sh` y `test/etapa1.sh` en las dos arquitecturas. La Etapa 1 se verificó
-  en x86_64 (Ubuntu 22.04, gcc 11.4.0, valgrind 3.18.1); falta hacerlo en la VM aarch64.
+  que correr toda la secuencia de §4 en las dos arquitecturas. Al cierre de la Etapa 3 (2026-12-05) la
+  secuencia completa (`make test`, `smoke.sh`, `etapa1.sh`, `etapa3.sh`, `etapa5.sh`, normal, valgrind y
+  ASan/UBSan) pasó en x86_64 (contenedor Ubuntu 25.04) y en la VM aarch64. Repetirlo al cerrar cada etapa.
 
 ## 8. Lo que un agente NO debe hacer
 
@@ -357,7 +423,7 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
     rechaza `make clean all` y `make debug` sobre objetos normales, sin make recursivo.
   - Verificado: 8 suites de libcheck (42 checks), `test/smoke.sh` y `test/etapa1.sh` normal, bajo valgrind
     (0 errores, sin leaks) y con ASan/UBSan, en x86_64 (Ubuntu 22.04, gcc 11.4.0, valgrind 3.18.1). Última
-    corrida: 2026-12-05. Falta correrlo en la VM aarch64 de referencia.
+    corrida: 2026-12-05. En la VM aarch64 pasó junto con la Etapa 3 (2026-12-05).
   - 2026-12-05: se borró de `etapa1.sh` el caso "origin cierra con RST mientras el cliente sigue mandando"
     (escenario raro, mezclaba dos chequeos y bajo valgrind fallaba 1 de cada 3 veces). Queda sabido, sin
     test: si falla el `send` al origin, `copy_fail` no lee lo que quedaba en la cola de recepción del kernel
@@ -372,7 +438,26 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
 - [ ] Etapa 2: IPv6, FQDN con thread, iteración de addrinfo, errno → REP, escucha IPv6. **Antes de RESOLV**:
   resolver el aviso de DNS a la conexión equivocada (ver §7): guardar `data` en el job y compararlo con
   `item->data`, o descartar los jobs del fd al desregistrar.
-- [ ] Etapa 3: users + auth RFC 1929. Hito: `curl --socks5-hostname user:pass@...`.
+- [x] Etapa 3 (cerrada 2026-12-05, rama `etapa-3-auth` → `main`): users + auth
+  RFC 1929. Hito `curl --socks5 juan:1234@127.0.0.1:1080 ...` ok; `--socks5-hostname` queda para la etapa 2 (FQDN).
+  - `users.{c,h}` (tabla de 64, contrato `admin_ops`), `auth.{c,h}` (parser + marshall, patrón `hello`),
+    estados AUTH_READ/AUTH_WRITE en `socks5nio.c`, política del hello (con usuarios se exige `02`), `username`
+    en `struct socks5` para el log, `main.c` carga `-u` y cablea `admin_ops`, `args.c` valida `-u`/`-a` (1..255).
+  - Tests: `users_test` (34), `auth_test` (22), `test/etapa3.sh` (21 casos). `etapa5.sh` prueba `USERS`,
+    `ADDUSER`, `DELUSER`, `PASSWD` con la tabla real. `smoke.sh` y `etapa1.sh` pasan `-P` (pendiente de la 5).
+  - Verificado el 2026-12-05 en x86_64 (contenedor Ubuntu 25.04) y en la VM aarch64 de referencia (secuencia
+    completa de §4): `make` y `make debug` sin warnings, 13 suites al 100 % (también `CK_FORK=no`), `smoke.sh`,
+    `etapa1.sh`, `etapa3.sh` y `etapa5.sh` normal, bajo valgrind (0 errores, sin leaks) y con ASan/UBSan.
+  - Decisiones: con usuarios cargados se exige `02` (un cliente que solo ofrece `00` recibe `05 FF`); auth por
+    conexión, sin estado entre conexiones; claves en texto plano en RAM (va al informe); `01 01` cierra vía
+    CLOSING; mensaje mal formado → ERROR sin reply.
+  - Bug encontrado en la VM (2026-12-05) y corregido: `users_check` comparaba con `strcmp`, así que
+    `juan\0xxx` / `1234` autenticaba como `juan` (RFC 1929 §2: UNAME y PASSWD son octetos con largo). Ahora
+    `users_check(name, len, pass, len)` exige mismo largo y mismos octetos (`strlen` + `memcmp`); el parser
+    expone `ulen`/`plen`. No era bypass (hacía falta la credencial correcta primero) pero sí incorrección
+    protocolar. Regresión en `users_test`, `auth_test` y `etapa3.sh` (casos 6-7). Va al informe.
+  - Pendiente: `STATS` sigue en 503 hasta `metrics` (etapa 4); el log de acceso (etapa 4) ya tiene
+    `s->username` disponible.
 - [ ] Etapa 4: log de acceso + métricas.
 - [x] Etapa 5 (cerrada 2026-12-05, rama `etapa-5-admin` → `main`): protocolo de admin, servidor,
   configuración en caliente y cliente.
@@ -382,12 +467,11 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   - Tests: `config_test` (18), `admin_parser_test` (23), `admin_test` (34), `test/etapa5.sh` (26 casos).
   - Verificado el 2026-12-05 en x86_64 (Ubuntu 22.04, gcc 11.4.0, valgrind 3.18.1): `make` y `make debug` sin
     warnings, 11 suites de libcheck al 100 % (también con `CK_FORK=no`), `smoke.sh`, `etapa1.sh` y `etapa5.sh`
-    normal, y todo eso bajo valgrind (0 errores, sin leaks) y con ASan/UBSan. Falta aarch64.
-  - Pendiente: cablear `admin_ops` en `main.c` cuando existan `users` (etapa 3) y `metrics` (etapa 4); hasta
-    entonces `STATS`, `USERS`, `ADDUSER`, `DELUSER` y `PASSWD` responden 503.
-  - Pendiente: `smoke.sh` y `etapa1.sh` levantan el servidor sin `-P`, así que el admin queda en 8080 y si
-    ese puerto está ocupado el servidor no arranca (decidido: sin admin no arranca). Pasarles `-P`. Además
-    un comentario de `etapa1.sh` todavía nombra `SOCKS5_LINGER_SECONDS`.
+    normal, y todo eso bajo valgrind (0 errores, sin leaks) y con ASan/UBSan. En la VM aarch64 pasó junto con
+    la Etapa 3 (2026-12-05).
+  - Pendiente: cablear `metric_at` en `main.c` cuando exista `metrics` (etapa 4); hasta entonces `STATS`
+    responde 503. Los comandos de usuarios quedaron cableados en la Etapa 3.
+  - `smoke.sh` y `etapa1.sh` levantaban el servidor sin `-P` (admin en 8080 fijo). Resuelto en la Etapa 3.
   - Sabido, sin test (escenario raro): después de `QUIT` o del tercer `AUTH` fallido, si el cliente mandó
     más datos que quedaron sin leer, el `close` sale con RST y puede perderse la última respuesta. Arreglo:
     cierre como CLOSING (`shutdown` + descartar hasta EOF con plazo).
@@ -402,24 +486,25 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
 
 ### Estado actual (2026-12-05)
 
-- Ramas: `main` tiene las Etapas 1 y 5 completas (merges de `etapa-1-proxy` y `etapa-5-admin`, 2026-12-05).
-  Las Etapas 2, 3 y 4 las hacen otros integrantes en paralelo.
+- Ramas: `main` tiene las Etapas 1, 5 y 3 completas (merges de `etapa-1-proxy`, `etapa-5-admin` y
+  `etapa-3-auth`, 2026-12-05). Las Etapas 2 y 4 las hacen otros integrantes en paralelo.
 - Regla: el `AGENTS.md` de `main` refleja siempre el estado completo del proyecto, incluido el trabajo que
   todavía está en otras ramas. Cada vez que se actualiza en una rama, llevar el mismo archivo a `main`.
 - Qué funciona: proxy SOCKS5 sin autenticación hacia destinos IPv4 (probado con HTTP, HTTPS y keep-alive;
   sirve para cualquier TCP), conexiones persistentes, backpressure, errores REP 05/07/08, cierre con FIN tras
   un reply de error, plazos por conexión, protocolo de admin en `127.0.0.1:8080` (`-L`, `-P`, `-a`),
-  `CONFIG`/`SET` de `buffer_size` y `linger_timeout` en caliente, cliente `bin/client`.
-- Qué no: FQDN e IPv6 (REP 08), usuario/contraseña (`05 01 02` → `05 FF`), timeout de connect y de
-  inactividad (solo hay plazo tras un error), log, métricas (y por eso `STATS` y los comandos de usuarios
-  del admin responden 503), informe.
-- Pendiente antes de la entrega: correr los tests en la VM aarch64 (se decidió mergear las Etapas 1 y 5 sin
-  hacerlo, ver §7).
+  `CONFIG`/`SET` de `buffer_size` y `linger_timeout` en caliente, cliente `bin/client`, autenticación
+  usuario/contraseña (RFC 1929) exigida cuando hay `-u`, usuarios en caliente por el admin (`USERS`, `ADDUSER`,
+  `DELUSER`, `PASSWD`).
+- Qué no: FQDN e IPv6 (REP 08), timeout de connect y de inactividad (solo hay plazo tras un error), log,
+  métricas (y por eso `STATS` responde 503), informe.
+- Verificado en las dos arquitecturas (x86_64 y VM aarch64) al cierre de la Etapa 3; repetir al cerrar cada
+  etapa (ver §7).
 - Siguiente: Etapa 2, en una rama `etapa-2` desde `main`. Primero el fix del aviso de DNS (§7),
   después IPv6 en CONNECTING, RESOLV con thread, iteración de `addrinfo`, errno → REP completo, timeout de
   connect con el mecanismo de plazos y `-l` con IPv6 en `main.c`.
 - Decisiones abiertas del grupo: `python3` como dependencia de test (§2.4, lo usan `test/etapa1.sh` y
-  `test/etapa5.sh`); `select` vs `poll` (§7); política de auth (¿con usuarios cargados se exige `0x02`?).
+  `test/etapa5.sh`); `select` vs `poll` (§7). Decidido en la Etapa 3: con usuarios cargados se exige `0x02`.
   Decidido: el protocolo de admin es texto por líneas (estilo POP3), ver `docs/protocolo-admin.txt`.
 
 ## 10. Referencias

@@ -20,7 +20,7 @@ Flags: `-std=c11 -pedantic -Wall -Wextra -D_POSIX_C_SOURCE=200809L`. Compila sin
 Las dependencias entre `.c` y headers se generan solas (`-MMD -MP`).
 
 Dependencias (Ubuntu): `build-essential git valgrind check pkg-config curl netcat-openbsd iperf3 xxd python3`
-(`python3` solo lo usan `test/etapa1.sh` y `test/etapa5.sh`).
+(`python3` solo lo usan `test/etapa1.sh`, `test/etapa3.sh` y `test/etapa5.sh`).
 Target: Linux. macOS no es target.
 
 ## Verificar
@@ -31,6 +31,7 @@ make test                                   # tests unitarios (admin, admin_pars
 test/smoke.sh bin/socks5d 1080              # humo: hello 05 01 00 → 05 00; 05 01 02 → 05 FF; SIGTERM → exit 0
 test/smoke.sh bin/socks5d 1080 "valgrind --leak-check=full --error-exitcode=1"
 test/etapa1.sh bin/socks5d 1080 [valgrind]  # proxy contra un origin local (python3 -m http.server)
+test/etapa3.sh bin/socks5d 1080 [valgrind]  # autenticación usuario/contraseña (-u juan:1234) y usuarios en caliente
 test/etapa5.sh bin/socks5d 1080 [valgrind]  # protocolo de admin en :8080 (puerto + 7000) y bin/client
 make clean && make debug && make test       # tests unitarios con ASan/UBSan; después los scripts de nuevo
 ```
@@ -51,7 +52,7 @@ Opciones de `socks5d`:
 | `-L <dirección>` | dirección del servicio de administración (IPv4 o IPv6 literal) | `127.0.0.1` |
 | `-P <puerto>` | puerto del servicio de administración | `8080` |
 | `-a <usuario>:<clave>` | credencial de administración. Sin ella el servicio escucha pero todo `AUTH` falla | — |
-| `-u <usuario>:<clave>` | usuario del proxy (hasta 10) | — |
+| `-u <usuario>:<clave>` | usuario del proxy (hasta 10 por línea de comandos; más con `adduser`). Con al menos uno, el proxy exige autenticación usuario/contraseña (RFC 1929); sin ninguno, solo acepta conexiones sin autenticación | — |
 | `-h`, `-v` | ayuda y versión | |
 
 ### Cliente de administración
@@ -72,8 +73,9 @@ que el servidor. Imprime los datos en stdout y los errores en stderr. Sale con 0
 ```
 
 El protocolo es texto por líneas y también se puede usar a mano con `nc 127.0.0.1 8080` (ver
-`docs/protocolo-admin.txt`). Mientras no estén las etapas de usuarios y métricas, `stats`, `users`, `adduser`,
-`deluser` y `passwd` responden `-ERR 503`.
+`docs/protocolo-admin.txt`). Los cambios de usuarios (`adduser`, `deluser`, `passwd`) aplican a las conexiones
+nuevas; las ya autenticadas siguen hasta que terminan. La tabla admite hasta 64 usuarios (`USERS_MAX`).
+Mientras no esté la etapa de métricas, `stats` responde `-ERR 503`.
 
 Probar a mano:
 
@@ -88,7 +90,7 @@ curl --socks5 127.0.0.1:1080 http://1.1.1.1                           # IP direc
 |---|---|
 | Servidor `socks5d` | `src/` |
 | Cliente del protocolo de admin | `client/` |
-| Tests libcheck, `smoke.sh`, `etapa1.sh`, `etapa5.sh` | `test/` |
+| Tests libcheck, `smoke.sh`, `etapa1.sh`, `etapa3.sh`, `etapa5.sh` | `test/` |
 | Cambios hechos al esqueleto de la cátedra | `docs/cambios-esqueleto.md` |
 | Especificación protocolo de admin | `docs/protocolo-admin.txt` |
 | Informe | `docs/informe.pdf` |

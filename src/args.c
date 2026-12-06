@@ -37,6 +37,12 @@ user(char* s, struct users* user)
     {
         *p = 0;
         p++;
+        // RFC 1929: nombre y clave de 1 a 255 bytes. Vale también para -a.
+        if (*s == 0 || *p == 0 || strlen(s) > 255 || strlen(p) > 255)
+        {
+            fprintf(stderr, "user name and password must have 1 to 255 bytes: %s\n", s);
+            exit(1);
+        }
         user->name = s;
         user->pass = p;
     }

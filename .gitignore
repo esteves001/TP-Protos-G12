@@ -7,3 +7,6 @@ core
 .DS_Store
 .vscode/
 .idea/
+
+# material de defensa, no va al repo
+docs/defensa-*.html

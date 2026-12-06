@@ -29,6 +29,7 @@
 #include "selector.h"
 #include "socks5nio.h"
 #include "admin.h"
+#include "users.h"
 
 static bool done = false;
 
@@ -42,6 +43,22 @@ int
 main(const int argc, char **argv) {
     struct socks5args args;
     parse_args(argc, argv, &args);
+
+    // usuarios de -u: con al menos uno, el hello exige usuario/contraseña.
+    // El admin puede agregar más en caliente (ADDUSER).
+    users_init();
+    for(unsigned i = 0; i < MAX_USERS && args.users[i].name != NULL; i++) {
+        switch(users_add(args.users[i].name, args.users[i].pass)) {
+            case ADMIN_USER_OK:
+                break;
+            case ADMIN_USER_EXISTS:
+                fprintf(stderr, "duplicate user: %s\n", args.users[i].name);
+                return 1;
+            default:
+                fprintf(stderr, "cannot add user: %s\n", args.users[i].name);
+                return 1;
+        }
+    }
 
     // no tenemos nada que leer de stdin
     close(0);
@@ -137,11 +154,11 @@ main(const int argc, char **argv) {
         goto finally;
     }
     static const struct admin_ops admin_ops = {
-        .user_add    = NULL,
-        .user_del    = NULL,
-        .user_passwd = NULL,
-        .user_at     = NULL,
-        .metric_at   = NULL,
+        .user_add    = users_add,
+        .user_del    = users_del,
+        .user_passwd = users_passwd,
+        .user_at     = users_at,
+        .metric_at   = NULL,        // etapa 4
     };
     struct admin_server admin_server = {
         .ops  = &admin_ops,

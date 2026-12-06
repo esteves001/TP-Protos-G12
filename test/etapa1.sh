@@ -9,6 +9,7 @@
 #
 # Variables de entorno opcionales:
 #   ORIGIN_PORT  puerto del origin local          (default: puerto + 17000)
+#   ADMIN_PORT   puerto del protocolo de admin   (default: puerto + 7000)
 #   BIG_MB       tamaño del archivo grande en MB  (default: 200; 40 con valgrind)
 #   RSS_MAX_KB   crecimiento de RSS tolerado      (default: 16384)
 #   NCONC        cantidad de curl simultáneos     (default: 20)
@@ -39,6 +40,7 @@ BIN=${1:-bin/socks5d}
 PORT=${2:-1080}
 MODE=${3:-}
 ORIGIN_PORT=${ORIGIN_PORT:-$((PORT + 17000))}
+ADMIN_PORT=${ADMIN_PORT:-$((PORT + 7000))}
 if [ "$MODE" = valgrind ]; then
     BIG_MB=${BIG_MB:-40}
 else
@@ -106,9 +108,9 @@ origin_pid=$!
 if [ "$MODE" = valgrind ]; then
     valgrind --leak-check=full --show-leak-kinds=all --error-exitcode=1 \
         --log-file="$tmp/valgrind.log" \
-        "$BIN" -l 127.0.0.1 -p "$PORT" >"$tmp/proxy.out" 2>"$tmp/proxy.err" &
+        "$BIN" -l 127.0.0.1 -p "$PORT" -P "$ADMIN_PORT" >"$tmp/proxy.out" 2>"$tmp/proxy.err" &
 else
-    "$BIN" -l 127.0.0.1 -p "$PORT" >"$tmp/proxy.out" 2>"$tmp/proxy.err" &
+    "$BIN" -l 127.0.0.1 -p "$PORT" -P "$ADMIN_PORT" >"$tmp/proxy.out" 2>"$tmp/proxy.err" &
 fi
 proxy_pid=$!
 
@@ -300,7 +302,7 @@ fi
 # ---------------------------------------------------------------- 15. plazo de CLOSING
 # 10 clientes reciben 05 FF y se quedan quietos sin cerrar. RFC 1928 §6 pide
 # cerrar a lo sumo 10 s después de un reply de error: el proxy tiene que
-# soltarlos por plazo (SOCKS5_LINGER_SECONDS = 5, revisado cada 1 s).
+# soltarlos por plazo (linger_timeout de la config, 5 s, revisado cada 1 s).
 out=$(timeout 30 python3 -I - "$PORT" "$proxy_pid" <<'EOF'
 import os, socket, sys, time
 port, pid = int(sys.argv[1]), int(sys.argv[2])

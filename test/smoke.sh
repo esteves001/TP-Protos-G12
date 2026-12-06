@@ -6,15 +6,18 @@
 #
 # 1. 05 01 00  -> responde 05 00 (y queda esperando el request; nc corta
 #                 por -w).
-# 2. 05 01 02  -> responde 05 FF y cierra (user/pass aún no soportado).
+# 2. 05 01 02  -> responde 05 FF y cierra (sin -u no se ofrece user/pass;
+#                 con usuarios ver test/etapa3.sh).
 # 3. SIGTERM   -> el servidor termina con código 0.
 set -u
 BIN=${1:-bin/socks5d}
 PORT=${2:-1080}
 WRAP=${3:-}
+ADMIN_PORT=${ADMIN_PORT:-$((PORT + 7000))}
 fail=0
 
-$WRAP "$BIN" -p "$PORT" >/dev/null 2>smoke-server.err &
+# -P: sin él el admin iría a 8080 y si está ocupado el servidor no arranca
+$WRAP "$BIN" -p "$PORT" -P "$ADMIN_PORT" >/dev/null 2>smoke-server.err &
 pid=$!
 # esperar a que escuche
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
