@@ -236,8 +236,9 @@ START_TEST (test_selector_unregister_clears_pending) {
 
     // lo que habría devuelto poll: ambos listos (con select eran
     // FD_SET sobre slave_r/slave_w)
-    PFD(s, closer)->revents       = POLLIN;
-    PFD(s, reuse_victim)->revents = POLLIN | POLLOUT;
+    pollfd_build(s);
+    s->pfds[s->fds[closer].pidx].revents       = POLLIN;
+    s->pfds[s->fds[reuse_victim].pidx].revents = POLLIN | POLLOUT;
 
     handle_iteration(s);
     ck_assert_uint_eq(0, reuse_new_owner_calls);
@@ -429,6 +430,46 @@ START_TEST (test_selector_fd_above_fd_setsize) {
 END_TEST
 
 /*
+ * Regresión (de este mismo cambio, no del esqueleto): con el self-pipe en
+ * una entrada extra de un arreglo indexado por fd, poll recibía
+ * nfds = max_fd + 2, y si el último fd posible (RLIMIT_NOFILE - 1) estaba
+ * registrado eso superaba RLIMIT_NOFILE: poll fallaba con EINVAL y el
+ * servidor terminaba ("serving: Invalid argument") justo al quedarse sin
+ * fds. Se usa el límite que ve el proceso (bajo valgrind es menor).
+ */
+START_TEST (test_selector_select_with_last_fd) {
+    fix_nofile();
+    high_reads   = 0;
+    const struct selector_init conf = {
+        .select_timeout = { .tv_sec = 1 },
+    };
+    ck_assert_int_eq(SELECTOR_SUCCESS, selector_init(&conf));
+    fd_selector s = selector_new(INITIAL_SIZE);
+    ck_assert_ptr_nonnull(s);
+
+    struct rlimit rl;
+    ck_assert_int_eq(0, getrlimit(RLIMIT_NOFILE, &rl));
+    const int last = (int) rl.rlim_cur - 1;
+    int p[2];
+    ck_assert_int_eq(0, pipe(p));
+    ck_assert_int_eq(last, dup2(p[0], last));
+    close(p[0]);
+
+    const struct fd_handler h = { .handle_read = high_read };
+    ck_assert_uint_eq(SELECTOR_SUCCESS,
+                      selector_register(s, last, &h, OP_READ, NULL));
+    ck_assert_int_eq(1, write(p[1], "x", 1));
+    ck_assert_uint_eq(SELECTOR_SUCCESS, selector_select(s));
+    ck_assert_uint_eq(1, high_reads);
+
+    ck_assert_uint_eq(SELECTOR_SUCCESS, selector_unregister_fd(s, last));
+    close(last);
+    close(p[1]);
+    selector_destroy(s);
+}
+END_TEST
+
+/*
  * Regresión: selector_register solo agrandaba el arreglo si fd > fd_size,
  * así que un fd igual a fd_size escribía un item fuera del arreglo. Con
  * select no se llegaba (fd_size = FD_SETSIZE + 1 y INVALID_FD cortaba en
@@ -558,6 +599,7 @@ suite(void) {
     tcase_add_test(tc, test_selector_notify_block_wakes_select);
     tcase_add_test(tc, test_selector_fd_above_fd_setsize);
     tcase_add_test(tc, test_selector_register_fd_equal_to_capacity);
+    tcase_add_test(tc, test_selector_select_with_last_fd);
     tcase_add_test(tc, test_selector_fd_out_of_range);
     suite_add_tcase(s, tc);
 

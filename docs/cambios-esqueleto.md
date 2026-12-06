@@ -45,7 +45,11 @@ Formato: archivo, qué se cambió, por qué, commit.
   con 500 clientes se usan ~1006 fds. Los `fd_set master_*/slave_*` pasan a
   un arreglo `struct pollfd pfds[]` paralelo a `fds` (`events` = interés,
   `revents` = resultado; un fd sin interés lleva `fd = -1` para que
-  `POLLHUP` no lo despierte en cada vuelta). `ITEMS_MAX_SIZE` sale de
+  `POLLHUP` no lo despierte en cada vuelta). Desde el arreglo posterior al
+  paso 2, `pfds` es compacto y se arma antes de cada `poll`
+  (`pollfd_build`: self-pipe + fds con interés; cada item guarda su `pidx`
+  para que `unregister` limpie su `revents`): indexado por fd más la
+  entrada del pipe, `poll` daba `EINVAL` con el último fd posible en uso. `ITEMS_MAX_SIZE` sale de
   `RLIMIT_NOFILE` (`items_max_size()`), `INVALID_FD` ya no corta en
   `FD_SETSIZE`, y `EBADF` se detecta con `POLLNVAL`. `selector.h` no
   cambia. Al sacar el techo aparecieron dos bugs que tapaba: registrar un

@@ -90,10 +90,18 @@ azar `etapa2.sh ... valgrind`, y el selector deja de tocar señales del proceso 
 `pselect`?" cambia: ya no se usa; se usa `poll` + self-pipe, la técnica clásica de D. J. Bernstein para
 despertar un loop de eventos desde otro thread o desde un handler.
 
-**Detalle:** el pipe no ocupa un item del selector (no es un fd registrado): va en la posición 0 del
-arreglo de `poll` y los fds registrados en la posición `fd + 1` (macro `PFD`). Primero se lo registró
-como un item más, con su `handle_read`, pero chocaba con los tests que registran fds ficticios (5, 10):
-el pipe real podía tener justo ese número. Y cambiaba `max_fd`, que un test de la cátedra verifica.
+**Detalle:** el pipe no ocupa un item del selector (no es un fd registrado): va siempre primero en el
+arreglo que se le pasa a `poll`. Primero se lo registró como un item más, con su `handle_read`, pero
+chocaba con los tests que registran fds ficticios (5, 10): el pipe real podía tener justo ese número. Y
+cambiaba `max_fd`, que un test de la cátedra verifica.
+
+**El arreglo de `poll` se arma en cada vuelta y es compacto** (`pollfd_build`): el self-pipe y después,
+en orden de fd, solo los fds con interés. Cada item recuerda su posición (`pidx`) para que
+`selector_unregister_fd` limpie su `revents` (el equivalente del `FD_CLR` sobre `slave_*`). En el paso 1
+el arreglo estaba indexado por número de fd, y en el paso 2 el pipe ocupaba una entrada extra: con el
+último fd posible en uso (`RLIMIT_NOFILE - 1`), `poll` recibía `RLIMIT_NOFILE + 1` entradas y fallaba con
+`EINVAL` (complicación 3.5). Armarlo cuesta O(fd máximo) por vuelta, lo mismo que ya costaba recorrer los
+`fd_set` en `handle_iteration` con `select`.
 
 **SIGTERM:** sigue interrumpiendo `poll` (`EINTR`, `main.c` instala el handler sin `SA_RESTART`) y el
 loop sale. Si llega justo entre el chequeo de `done` y la entrada a `poll`, el servidor sale cuando vence
@@ -165,12 +173,14 @@ selector_init` y se actualiza el comentario de la librería), `src/server/main.c
 `.signal = SIGALRM`), `test/unit/selector_test.c`, `test/unit/resolv_test.c`.
 
 - `selector_init` solo copia la configuración (antes: `sigprocmask` + `sigaction` de la señal).
-- `selector_new` crea el pipe (`wake_open`, los dos extremos no bloqueantes) y lo pone en `pfds[0]`.
-  `selector_destroy` lo cierra (`wake_close`).
+- `selector_new` crea el pipe (`wake_open`, los dos extremos no bloqueantes); `selector_destroy` lo
+  cierra (`wake_close`).
 - `selector_notify_block`: `pthread_kill` → `write(wake[1], "", 1)`. Si el pipe está lleno (`EAGAIN`) ya
   hay un despertar pendiente y alcanza.
-- `selector_select`: `poll(pfds, max_fd + 2, ...)` sin tocar la máscara de señales; si `pfds[0]` está
-  listo, `wake_drain` lee hasta `EAGAIN` antes de despachar.
+- `selector_select`: arma el arreglo (`pollfd_build`: el pipe en `pfds[0]` y los fds con interés detrás)
+  y llama a `poll(pfds, npfds, ...)` sin tocar la máscara de señales; si `pfds[0]` está listo,
+  `wake_drain` lee hasta `EAGAIN` antes de despachar. (Arreglo compacto desde el commit siguiente al
+  paso 2, ver 3.5; en el paso 2 era `pfds[fd + 1]` y `poll(pfds, max_fd + 2)`.)
 - Sale el campo `selector_thread` (era para el `pthread_kill`; su arreglo de la Etapa 4, asignarlo en
   `selector_new`, queda sin objeto). El check de esa regresión sigue: ahora prueba que un aviso anterior
   al primer `select` se entrega.
@@ -245,3 +255,25 @@ self-pipe no hay `pselect` ni señal de aviso. Verificación (VM aarch64, valgri
 10 corridas seguidas de `test/e2e/etapa2.sh bin/socks5d 2080 valgrind`, las 10 con
 `== etapa2: todo ok`, 0 `FAIL`, `ERROR SUMMARY: 0 errors` y `All heap blocks were freed -- no leaks are
 possible`.
+
+### 3.5 `serving: Invalid argument` al quedarse sin fds (bug introducido en el paso 2)
+
+Síntoma (VM aarch64, al probar el paso 3 con `ulimit -n 64` y 80 clientes que no cierran): el servidor
+terminó solo, con exit 2.
+
+```
+sin credencial de management (-a): todo AUTH va a fallar
+serving: Invalid argument
+```
+
+Causa: `poll(2)` devuelve `EINVAL` si `nfds` supera `RLIMIT_NOFILE`. Con el arreglo del paso 2 (indexado
+por fd y con el self-pipe en una entrada extra) se le pasaba `max_fd + 2`; con el fd 63 en uso y límite
+64, eso es 65. O sea: justo cuando el proceso se quedaba sin fds, el servidor se caía. Con el paso 1 solo
+(sin la entrada extra) daba como mucho `max_fd + 1` = 64 y no pasaba.
+
+Solución: arreglo compacto armado en cada vuelta (ver 1.2): una entrada por fd con interés más el pipe,
+siempre ≤ fds abiertos ≤ `RLIMIT_NOFILE`. Regresión `test_selector_select_with_last_fd`: registra un pipe
+en el fd `RLIMIT_NOFILE - 1` (el límite que ve el proceso; bajo valgrind es menor) y `selector_select` tiene
+que despacharlo; con el código del paso 2 devuelve `SELECTOR_IO` (`EINVAL`). `selector_test` 15 → 16.
+Después del arreglo, el mismo experimento: `CPU en 2 s: 0 ticks de 200 (fds: 64)` y, al cerrar los
+clientes, el proxy vuelve a contestar `05 00`.

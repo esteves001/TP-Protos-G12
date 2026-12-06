@@ -75,6 +75,11 @@ struct item {
    fd_interest         interest;
    const fd_handler   *handler;
    void *              data;
+   /**
+    * posición de este fd en `pfds' en la vuelta actual del poll; -1 si no
+    * entró (sin interés, o se registró después de armar el arreglo)
+    */
+   int                 pidx;
 };
 
 /* tarea bloqueante */
@@ -90,12 +95,6 @@ struct blocking_job {
     /** el siguiente en la lista */
     struct blocking_job *next;
 };
-
-/**
- * la entrada de poll del fd `fd'. La 0 es del self-pipe: así el pipe no
- * ocupa un item (no choca con un fd registrado ni cuenta para max_fd).
- */
-#define PFD(s, fd) (&(s)->pfds[(size_t)(fd) + 1])
 
 /** máximo si getrlimit falla (no debería): el viejo techo de select */
 #define FD_FALLBACK_MAX 1024
@@ -117,16 +116,22 @@ struct fdselector {
     int max_fd;  // max(.fds[].fd)
 
     /**
-     * lo que se le pasa a poll(2), en paralelo con `fds': pfds[0] es el
-     * self-pipe (wake[0]) y pfds[i + 1] el fd i (ver PFD); fd_size + 1
-     * entradas. Reemplaza a los fd_set de select:
-     * `events' hace de master_r/master_w (POLLIN/POLLOUT según el interés)
-     * y `revents' de slave_r/slave_w (poll no toca `fd' ni `events', así
-     * que no hace falta copiarlos antes de cada llamada). Una entrada sin
-     * uso o sin interés lleva fd = -1: poll la ignora (si quedara con
-     * events = 0, POLLHUP/POLLERR la despertarían igual en cada vuelta).
+     * lo que se le pasa a poll(2), armado antes de cada llamada
+     * (pollfd_build): pfds[0] es el self-pipe (wake[0]) y después van, en
+     * orden de fd, los fds con interés; `npfds' entradas en uso, capacidad
+     * fd_size + 1. Reemplaza a los fd_set de select: `events' hace de
+     * master_r/master_w (POLLIN/POLLOUT según el interés) y `revents' de
+     * slave_r/slave_w.
+     *
+     * Compacto y no indexado por fd: poll(2) rechaza con EINVAL un nfds
+     * mayor que RLIMIT_NOFILE, y un arreglo indexado por fd más la entrada
+     * del self-pipe llegaba a RLIMIT_NOFILE + 1 cuando el último fd posible
+     * estaba en uso. Así hay a lo sumo una entrada por fd abierto. Un fd
+     * sin interés no entra: con events = 0, POLLHUP/POLLERR lo despertarían
+     * igual en cada vuelta.
      */
     struct pollfd  *pfds;
+    nfds_t          npfds;
 
     /** timeout para usar en poll(), en milisegundos */
     int timeout_ms;
@@ -195,18 +200,12 @@ size_t next_capacity(const size_t n) {
 
 static inline void
 item_init(struct item *item) {
-    item->fd = FD_UNUSED;
-}
-
-static inline void
-pollfd_init(struct pollfd *pfd) {
-    pfd->fd      = -1;
-    pfd->events  = 0;
-    pfd->revents = 0;
+    item->fd   = FD_UNUSED;
+    item->pidx = -1;
 }
 
 /**
- * inicializa los nuevos items (y sus pollfd). `last' es el indice anterior.
+ * inicializa los nuevos items. `last' es el indice anterior.
  * asume que ya está blanqueada la memoria.
  */
 static void
@@ -214,7 +213,6 @@ items_init(fd_selector s, const size_t last) {
     assert(last <= s->fd_size);
     for(size_t i = last; i < s->fd_size; i++) {
         item_init(s->fds + i);
-        pollfd_init(PFD(s, i));
     }
 }
 
@@ -236,27 +234,40 @@ items_max_fd(fd_selector s) {
 }
 
 /**
- * refleja el interés del item en su pollfd (lo que antes hacía FD_SET /
- * FD_CLR sobre master_r y master_w). No toca `revents': si esto pasa
- * durante handle_iteration, el aviso que ya trajo poll se sigue filtrando
- * por el interés actual del item al despachar, como con select.
+ * arma `pfds' para el próximo poll: el self-pipe y cada fd con interés (lo
+ * que con select eran los FD_SET sobre master_r/master_w y la copia a
+ * slave_*). Deja en cada item su posición (`pidx').
  */
 static void
-items_update_pollfd(fd_selector s, const int fd) {
-    const struct item *item = s->fds + fd;
-    struct pollfd     *pfd  = PFD(s, fd);
-    short events = 0;
-
-    if(ITEM_USED(item)) {
+pollfd_build(fd_selector s) {
+    nfds_t n = 0;
+    s->pfds[n].fd      = s->wake[0];
+    s->pfds[n].events  = POLLIN;
+    s->pfds[n].revents = 0;
+    n++;
+    for(int i = 0; i <= s->max_fd; i++) {
+        struct item *item = s->fds + i;
+        if(!ITEM_USED(item)) {
+            continue;
+        }
+        short events = 0;
         if(item->interest & OP_READ) {
             events |= POLLIN;
         }
         if(item->interest & OP_WRITE) {
             events |= POLLOUT;
         }
+        if(events == 0) {
+            item->pidx = -1;
+            continue;
+        }
+        item->pidx         = (int) n;
+        s->pfds[n].fd      = i;
+        s->pfds[n].events  = events;
+        s->pfds[n].revents = 0;
+        n++;
     }
-    pfd->events = events;
-    pfd->fd     = events == 0 ? -1 : fd;
+    s->npfds = n;
 }
 
 /**
@@ -289,7 +300,6 @@ ensure_capacity(fd_selector s, const size_t n) {
             ret = SELECTOR_ENOMEM;
         } else {
             s->fd_size = new_size;
-            pollfd_init(s->pfds); // la del self-pipe la llena wake_open
             items_init(s, 0);
         }
     } else {
@@ -348,7 +358,7 @@ wake_close(fd_selector s) {
     }
 }
 
-/** crea el self-pipe y lo pone en pfds[0], para lectura */
+/** crea el self-pipe (pollfd_build lo pone primero en pfds) */
 static int
 wake_open(fd_selector s) {
     if(-1 == pipe(s->wake)) {
@@ -359,9 +369,6 @@ wake_open(fd_selector s) {
        || -1 == selector_fd_set_nio(s->wake[1])) {
         return -1; // selector_destroy cierra los dos
     }
-    s->pfds[0].fd      = s->wake[0];
-    s->pfds[0].events  = POLLIN;
-    s->pfds[0].revents = 0;
     return 0;
 }
 
@@ -486,12 +493,12 @@ selector_register(fd_selector        s,
         item->handler  = handler;
         item->interest = interest;
         item->data     = data;
+        item->pidx     = -1; // entra a poll recién en la próxima vuelta
 
         // actualizo colaterales
         if(fd > s->max_fd) {
             s->max_fd = fd;
         }
-        items_update_pollfd(s, fd);
     }
 
 finally:
@@ -525,12 +532,14 @@ selector_unregister_fd(fd_selector       s,
 
     // Si esto ocurre durante handle_iteration, `revents' todavía tiene el
     // resultado del poll para este número de fd (con select eran los
-    // slave_*). Si el fd se reusa (socket/accept) en la misma iteración, el
-    // nuevo dueño recibiría un aviso de lectura/escritura que no es suyo.
-    // Ver AGENTS.md §7.
+    // slave_*, y aquí se hacía FD_CLR). Si el fd se reusa (socket/accept)
+    // en la misma iteración, el nuevo dueño recibiría un aviso de
+    // lectura/escritura que no es suyo. Ver AGENTS.md §7.
+    if(item->pidx >= 0 && (nfds_t) item->pidx < s->npfds) {
+        s->pfds[item->pidx].revents = 0;
+    }
     memset(item, 0x00, sizeof(*item));
     item_init(item);
-    pollfd_init(PFD(s, fd));
     s->max_fd = items_max_fd(s);
 
 finally:
@@ -550,8 +559,10 @@ selector_set_interest(fd_selector s, int fd, fd_interest i) {
         ret = SELECTOR_IARGS;
         goto finally;
     }
+    // el cambio vale desde el próximo poll (pollfd_build). Si esto pasa
+    // durante handle_iteration, el aviso que ya trajo poll se filtra por el
+    // interés actual del item al despachar, como con select.
     item->interest = i;
-    items_update_pollfd(s, fd);
 finally:
     return ret;
 }
@@ -584,17 +595,18 @@ selector_set_interest_key(struct selector_key *key, fd_interest i) {
  */
 static void
 handle_iteration(fd_selector s) {
-    int n = s->max_fd;
     struct selector_key key = {
         .s = s,
     };
 
-    for (int i = 0; i <= n; i++) {
+    // pfds[0] es el self-pipe; los demás, fds registrados en orden de fd
+    for (nfds_t k = 1; k < s->npfds; k++) {
+        const int    i    = s->pfds[k].fd;
         struct item *item = s->fds + i;
         if(ITEM_USED(item)) {
             key.fd   = item->fd;
             key.data = item->data;
-            if(PFD(s, i)->revents & POLL_READY_READ) {
+            if(s->pfds[k].revents & POLL_READY_READ) {
                 if(OP_READ & item->interest) {
                     if(0 == item->handler->handle_read) {
                         assert(("OP_READ arrived but no handler. bug!" == 0));
@@ -605,7 +617,7 @@ handle_iteration(fd_selector s) {
             }
             // `revents' se relee: el handle_read de arriba pudo desregistrar
             // este fd (y entonces quedó en 0)
-            if(PFD(s, i)->revents & POLL_READY_WRITE) {
+            if(s->pfds[k].revents & POLL_READY_WRITE) {
                 if(OP_WRITE & item->interest) {
                     if(0 == item->handler->handle_write) {
                         assert(("OP_WRITE arrived but no handler. bug!" == 0));
@@ -688,7 +700,8 @@ selector_select(fd_selector s) {
 
     // los avisos de los threads llegan por el self-pipe (wake[0] está
     // registrado): no hace falta la máscara de señales de pselect.
-    int fds = poll(s->pfds, (nfds_t) s->max_fd + 2, s->timeout_ms);
+    pollfd_build(s);
+    int fds = poll(s->pfds, s->npfds, s->timeout_ms);
 
     if(-1 == fds) {
         switch(errno) {
@@ -705,9 +718,9 @@ selector_select(fd_selector s) {
         // con select un fd cerrado sin desregistrar hacía fallar toda la
         // llamada con EBADF; poll lo marca con POLLNVAL en su entrada. Se
         // conserva el comportamiento: avisar cuál es y terminar con error.
-        for(int i = 0 ; i <= s->max_fd; i++) {
-            if(PFD(s, i)->revents & POLLNVAL) {
-                fprintf(stderr, "Bad descriptor detected: %d\n", i);
+        for(nfds_t k = 0 ; k < s->npfds; k++) {
+            if(s->pfds[k].revents & POLLNVAL) {
+                fprintf(stderr, "Bad descriptor detected: %d\n", s->pfds[k].fd);
                 ret = SELECTOR_IO;
             }
         }
