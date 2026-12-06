@@ -218,6 +218,39 @@ pasa de `printf` (que no es async-signal-safe: si la señal cae dentro de otro `
 puede corromper el buffer de stdio) a un `write(2)` sobre stderr, y la bandera `done` pasa a
 `volatile sig_atomic_t` (el único tipo que C11 garantiza para escribir desde un handler).
 
+### 1.7 Diseño del stress test
+
+La consigna (§2.3) pide responder en el informe cuál es la máxima cantidad de conexiones simultáneas y cómo
+se degrada el throughput. `test/e2e/stress.sh` lo mide así:
+
+- **Una corrida por par (límite de fds, clientes):** `ulimit -n` 1024, 4096 y 524288 (el blando de una
+  sesión, uno intermedio y el duro de la VM) × 1, 10, 100, 500, 1000 y 2000 clientes. Cada corrida
+  levanta un proxy nuevo con ese límite (`bash -c 'ulimit -n N; exec ...'`), así las métricas y la
+  memoria no arrastran nada de la anterior. El generador y el origin corren con el límite más alto posible:
+  el límite que se estudia es el del proxy.
+- **Dos fases:** primero los N clientes hacen el handshake SOCKS (sin auth, CONNECT a un origin local), con
+  10 s de plazo; después, cuando **todos** terminaron (una barrera), los que conectaron piden datos a la vez
+  y leen durante 5 s. Así todas las conexiones están abiertas al mismo tiempo durante la medición (es lo que
+  significa "simultáneas") y el throughput se mide con las N activas, no con las que van quedando.
+- **Qué se mide:** conexiones simultáneas según el proxy (`max_concurrent_connections` por `STATS`) y
+  aceptadas (`historic_connections`); handshakes ok y fallidos (un cliente que no recibió el REP 00 en 10 s,
+  p. ej. porque no quedan fds y espera en el backlog); errores en la descarga (conexión cortada antes de
+  tiempo); throughput total (bytes recibidos por los clientes / 5 s) y por conexión (total / conexiones);
+  pico de memoria del proxy (`VmHWM` de `/proc`); CPU del proxy durante la descarga (% de un core); y que
+  termine con exit 0 al SIGTERM.
+- **Origin y generador en Python** (asyncio, un proceso por CPU; el origin con `SO_REUSEPORT`): `python3`
+  ya es dependencia de los tests, no hace falta `iperf3` (que no habla SOCKS) ni escribir un generador en C.
+  El origin manda bloques de 64 KB sin parar: el tamaño de la descarga lo fija el tiempo, no un archivo.
+- **Por qué medir la CPU del proxy:** el generador y el origin corren en la misma máquina y compiten por la
+  CPU. Si durante la descarga el proxy está al 100 % de un core, el límite es el proxy (que es un solo
+  thread) y no el generador; si estuviera por debajo, el número mediría al generador.
+- **Qué se pierde:** es loopback (sin latencia ni pérdida de red) y con el `buffer_size` por defecto (4096);
+  la VM tiene 6 CPUs compartidas entre proxy, generador y origin. Los números son de esta máquina, no
+  absolutos; lo que importa es la forma de la curva y dónde está el límite.
+- **Criterio de falla:** el script termina con 1 si alguna corrida con N dentro de la capacidad (2 fds por
+  conexión más ~10 propios: `2N + 10 ≤ ulimit -n`) tuvo errores, o si el proxy no terminó con 0. Por encima
+  de la capacidad los errores de handshake son lo que se quiere medir, no una falla.
+
 ## 2. Cambios hechos
 
 ### Paso 1: `poll` en vez de `select`
@@ -383,6 +416,14 @@ SIGTERM deja exactamente una línea en stdout, con los 8 campos del registro y e
 `Listening on TCP 127.0.0.1:<puerto>`, `Management on TCP 127.0.0.1:<admin>` y `signal 15, cleaning up and
 exiting`. `etapa1.sh` a `etapa5.sh` siguen ok (`etapa4.sh` lee el registro de stdout).
 
+### Paso 7: stress
+
+Archivos: `test/e2e/stress.sh` (diseño en 1.7) y `docs/stress-resultados.md` (las tres corridas, con el
+análisis). El código del servidor no cambió en este paso.
+
+Cómo se probó: corridas completas (18 combinaciones) en la VM aarch64 y en el contenedor x86_64; las dos
+terminan con `== stress: todo ok`. Los números y su lectura están en `docs/stress-resultados.md`.
+
 ## 3. Complicaciones encontradas
 
 ### 3.1 El check con fd 1500 falla bajo valgrind
@@ -499,3 +540,26 @@ prueba en Python): el primero cortó el exterior y el resto de las líneas fue a
 (`parse error near '||'`). No se modificó nada (se verificó con `git status`). Se escribió la sección en un
 archivo aparte y se insertó desde ahí. Queda como nota para quien siga editando los scripts: dentro de
 `etapa6.sh` los heredocs de Python usan `EOF` y `PY`.
+
+### 3.8 `resolv_test` falla de vez en cuando en la VM (DNS lento, no el self-pipe)
+
+Síntoma (VM aarch64, una vez dentro de `make test` y una de 40 corridas sueltas):
+
+```
+83%: Checks: 6, Failures: 1, Errors: 0
+test/unit/resolv_test.c:74:F:resolv:test_resolv_unknown_name:0: Assertion '1 == block_calls' failed: 1 == 1, block_calls == 0
+```
+
+Como el aviso cambió en el paso 2, lo primero fue descartar que se perdiera un aviso del self-pipe. No puede
+ser: el test llama a `selector_select` cada 50 ms y cada vuelta revisa la cola de avisos
+(`handle_block_notifications`) aunque el pipe no la haya despertado. `block_calls == 0` a los 20 s
+(`WAIT_SECONDS`) significa que el thread todavía no había avisado: `getaddrinfo("no-existe.invalid")` seguía
+esperando al DNS.
+
+Causa: el resolver de la VM. `getent ahosts no-existe.invalid` tarda 15,1, 18,3 y 11,3 s en tres
+corridas seguidas (`systemd-resolved`, con los dominios de búsqueda `tail6eefff.ts.net` y `Home`: prueba el
+nombre con cada uno). Las corridas del loop tardaron de 10 a 19 s; la que falló, 20 s. AGENTS.md anotaba
+~10 s para esto en la Etapa 2. Es del entorno y ya podía pasar antes de esta etapa.
+
+Por qué quedó así: el test no se tocó (subir `WAIT_SECONDS` sería ajustarlo al entorno). Queda anotado en
+la tabla de §4 de AGENTS.md como falla intermitente de entorno, con cómo reconocerla.
