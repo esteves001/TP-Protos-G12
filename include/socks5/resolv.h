@@ -29,6 +29,11 @@
  *
  * Todas las funciones salvo el thread interno se llaman solo desde el
  * thread del selector.
+ *
+ * Al apagar el servidor, `resolv_shutdown' espera (con tope) a que
+ * terminen los threads que siguen en getaddrinfo, para que el proceso no
+ * termine con un thread a mitad de la consulta (valgrind lo reporta como
+ * "possibly lost": su TLS y el estado del resolver de glibc).
  */
 struct resolv_job;
 
@@ -63,5 +68,23 @@ bool resolv_take(struct resolv_job *job, struct addrinfo **res, enum socks5_rep 
  * de llamarla `job' no se puede usar más.
  */
 void resolv_abandon(struct resolv_job *job);
+
+/**
+ * espera a lo sumo `seconds' a que terminen los threads de resolución que
+ * sigan vivos (p. ej. abandonados porque venció su plazo y el DNS todavía
+ * no contestó). Se llama una vez al apagar, después de destruir el
+ * selector: bloquea, así que nunca mientras se atienden conexiones.
+ *
+ * getaddrinfo no se puede interrumpir de forma segura (pthread_cancel no
+ * garantiza que glibc libere lo suyo), por eso se espera en vez de matar.
+ * El tope evita que un DNS que no contesta impida apagar el servidor.
+ *
+ * Ventana conocida: el thread descuenta justo antes de retornar, así que
+ * entre ese momento y su salida completa pasan unas pocas instrucciones.
+ * Cerrarla del todo exigiría threads joinables y pthread_join.
+ *
+ * @return true si no quedó ninguno vivo, false si venció el tope
+ */
+bool resolv_shutdown(unsigned seconds);
 
 #endif

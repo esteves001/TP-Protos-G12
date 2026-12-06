@@ -158,6 +158,39 @@ START_TEST(test_resolv_abandon) {
 }
 END_TEST
 
+/** segundos de CLOCK_MONOTONIC, con fracción */
+static double now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+/**
+ * apagado con una resolución abandonada en curso: resolv_shutdown espera a
+ * que su thread termine (antes el proceso salía con el thread a mitad de
+ * getaddrinfo y valgrind marcaba su TLS como "possibly lost").
+ */
+START_TEST(test_resolv_shutdown_waits_abandoned) {
+    struct owner o;
+    owner_init(&o);
+
+    struct resolv_job *job = resolv_start(o.s, o.fds[0], &o, "localhost", htons(80));
+    ck_assert_ptr_nonnull(job);
+    resolv_abandon(job); // como socks5_destroy al apagar
+    ck_assert(resolv_shutdown(WAIT_SECONDS));
+
+    owner_destroy(&o);
+}
+END_TEST
+
+/** sin threads vivos, resolv_shutdown vuelve enseguida */
+START_TEST(test_resolv_shutdown_idle) {
+    const double t0 = now();
+    ck_assert(resolv_shutdown(5));
+    ck_assert(now() - t0 < 1.0);
+}
+END_TEST
+
 Suite *suite(void) {
     Suite *s  = suite_create("resolv");
     TCase *tc = tcase_create("resolv");
@@ -167,6 +200,8 @@ Suite *suite(void) {
     tcase_add_test(tc, test_resolv_ipv6_literal);
     tcase_add_test(tc, test_resolv_unknown_name);
     tcase_add_test(tc, test_resolv_abandon);
+    tcase_add_test(tc, test_resolv_shutdown_waits_abandoned);
+    tcase_add_test(tc, test_resolv_shutdown_idle);
     suite_add_tcase(s, tc);
 
     return s;

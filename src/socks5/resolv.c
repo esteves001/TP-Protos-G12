@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 
 #include "request.h" // gai_error_to_rep
 #include "resolv.h"
@@ -41,6 +42,30 @@ struct resolv_job {
  */
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 
+/**
+ * threads de resolución vivos (protegido por `mutex'). resolv_shutdown
+ * espera, con `idle', a que llegue a 0.
+ */
+static unsigned       live = 0;
+static pthread_cond_t idle;
+static pthread_once_t idle_once = PTHREAD_ONCE_INIT;
+
+/** `idle' mide el tope con CLOCK_MONOTONIC: no salta con cambios de hora */
+static void idle_init(void) {
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&idle, &attr);
+    pthread_condattr_destroy(&attr);
+}
+
+/** el thread ya no toca nada compartido. Con `mutex' tomado. */
+static void thread_done(void) {
+    if (--live == 0) {
+        pthread_cond_broadcast(&idle);
+    }
+}
+
 static void job_free(struct resolv_job *job) {
     if (job->result != NULL) {
         freeaddrinfo(job->result);
@@ -67,9 +92,10 @@ static void *resolv_thread(void *arg) {
     pthread_mutex_lock(&mutex);
     if (job->abandoned) {
         // la conexión se fue: nadie va a retirar el resultado
-        pthread_mutex_unlock(&mutex);
         job->result = res;
         job_free(job);
+        thread_done();
+        pthread_mutex_unlock(&mutex);
         return NULL;
     }
     job->result      = res;
@@ -82,6 +108,7 @@ static void *resolv_thread(void *arg) {
     if (SELECTOR_SUCCESS != selector_notify_block(job->selector, job->fd, job->data)) {
         fprintf(stderr, "resolv: no se pudo avisar al selector\n");
     }
+    thread_done();
     pthread_mutex_unlock(&mutex);
     // desde acá el job es del thread del selector: no tocarlo más
     return NULL;
@@ -113,12 +140,20 @@ struct resolv_job *resolv_start(fd_selector s, int fd, void *data, const char *h
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &old);
 
+    pthread_once(&idle_once, idle_init);
+    pthread_mutex_lock(&mutex);
+    live++; // antes de crearlo: el thread puede terminar enseguida
+    pthread_mutex_unlock(&mutex);
+
     pthread_t tid;
     const int err = pthread_create(&tid, &attr, resolv_thread, job);
 
     pthread_sigmask(SIG_SETMASK, &old, NULL);
     pthread_attr_destroy(&attr);
     if (err != 0) {
+        pthread_mutex_lock(&mutex);
+        live--;
+        pthread_mutex_unlock(&mutex);
         free(job);
         return NULL;
     }
@@ -152,4 +187,21 @@ void resolv_abandon(struct resolv_job *job) {
     if (finished) {
         job_free(job);
     }
+}
+
+bool resolv_shutdown(const unsigned seconds) {
+    pthread_once(&idle_once, idle_init);
+
+    struct timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += (time_t)seconds;
+
+    pthread_mutex_lock(&mutex);
+    int err = 0;
+    while (live > 0 && err != ETIMEDOUT) {
+        err = pthread_cond_timedwait(&idle, &mutex, &deadline);
+    }
+    const bool all_done = (live == 0);
+    pthread_mutex_unlock(&mutex);
+    return all_done;
 }

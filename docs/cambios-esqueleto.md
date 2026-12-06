@@ -116,6 +116,11 @@ faltantes..."):
   dos: `0.0.0.0` y `::` (con `IPV6_V6ONLY`, si no Linux rechaza el segundo
   bind con `EADDRINUSE`). `args.c`: el default de `socks_addr` pasa de
   `"0.0.0.0"` a `NULL` ("todas") y la ayuda de `-l` lo dice.
+- Etapa 2: al salir, después de `selector_destroy`, `resolv_shutdown(5)`
+  espera hasta 5 s a los threads de resolución que sigan en `getaddrinfo`
+  (abandonados por timeout o por cierre). Sin esto el proceso podía terminar
+  con uno a mitad de la consulta y valgrind lo reportaba como "possibly
+  lost". Se eligió esperar con tope y no cancelarlos: ver AGENTS.md §5.
 - Salida normal (SIGTERM/SIGINT): el esqueleto hacía `err_msg = "closing"`
   al salir del loop, con lo que `finally` ejecutaba `perror("closing")`
   ("Interrupted system call") y retornaba 1 aun cuando todo había ido bien.

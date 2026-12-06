@@ -31,8 +31,17 @@
 #include "admin.h"
 #include "users.h"
 #include "passive.h"
+#include "resolv.h"
 
 #define N(x) (sizeof(x) / sizeof((x)[0]))
+
+/**
+ * cuánto espera el apagado a los threads de resolución que sigan en
+ * getaddrinfo (ver resolv_shutdown). Decisión de la etapa 2: esperar con
+ * tope en vez de cancelarlos; en el peor caso (un DNS que no contesta) el
+ * SIGTERM tarda esto de más.
+ */
+#define RESOLV_SHUTDOWN_SECONDS 5
 
 static bool done = false;
 
@@ -194,9 +203,14 @@ finally:
         ret = 1;
     }
     if(selector != NULL) {
+        // libera las conexiones; las que estaban resolviendo abandonan su job
         selector_destroy(selector);
     }
     selector_close();
+    if (!resolv_shutdown(RESOLV_SHUTDOWN_SECONDS)) {
+        fprintf(stderr, "resoluciones de nombres en curso tras %d s: se sale igual\n",
+                RESOLV_SHUTDOWN_SECONDS);
+    }
 
     socksv5_pool_destroy();
 
