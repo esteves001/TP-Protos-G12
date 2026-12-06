@@ -11,6 +11,9 @@ BreakBeforeBraces: Attach
 # if (x), for (...), pero f(x)
 SpaceBeforeParens: ControlStatements
 PointerAlignment: Right
+# alinear nombres y `=` en bloques de declaraciones seguidas, como el esqueleto
+AlignConsecutiveDeclarations: Consecutive
+AlignConsecutiveAssignments: Consecutive
 AllowShortFunctionsOnASingleLine: None
 AllowShortIfStatementsOnASingleLine: Never
 AllowShortLoopsOnASingleLine: false

@@ -341,7 +341,8 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
 ## 6. Convenciones de código
 
 - Formato: el de `.clang-format` (base LLVM, 4 espacios, 100 columnas, llaves en la misma línea, **tipo de
-  retorno en la misma línea que el nombre**, `if (` con espacio). El código existente todavía tiene el estilo
+  retorno en la misma línea que el nombre**, `if (` con espacio, nombres y `=` alineados en bloques de
+  declaraciones seguidas). El código existente todavía tiene el estilo
   del esqueleto (tipo de retorno en otra línea, `if(`): el reformateo de todo el código propio se hace más
   adelante, en un solo commit, cuando estén mergeadas las ramas abiertas. Hasta entonces, **formatear solo lo
   que uno cambia**: `git clang-format` antes de commitear (formatea las líneas modificadas respecto del índice).
