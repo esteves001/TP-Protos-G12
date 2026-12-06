@@ -9,6 +9,7 @@
 #
 # Variables de entorno opcionales:
 #   ORIGIN_PORT  puerto del origin local          (default: puerto + 17000)
+#   ORIGIN4_PORT puerto del origin solo IPv4      (default: ORIGIN_PORT + 1)
 #   ADMIN_PORT   puerto del protocolo de admin   (default: puerto + 7000)
 #
 # Necesita loopback IPv6 (::1). El origin escucha en ::1 y en 127.0.0.1 en el
@@ -23,13 +24,19 @@
 #   6. FQDN que no existe (.invalid, RFC 6761) -> REP 04 con BND 0.0.0.0:0
 #   7. FQDN + GET de a un byte: el thread de resolución y el parser
 #      toleran el request fragmentado
-#   8. SIGTERM -> el proxy termina con 0 (bajo valgrind: sin errores ni leaks)
+#   8. FQDN con varias direcciones y una caída: `localhost' a un origin que
+#      escucha solo en 127.0.0.1. Si `localhost' resuelve primero a ::1 (lo
+#      dice la salida) el proxy tiene que fallar ahí y conectar por IPv4; si
+#      resuelve solo a 127.0.0.1 el caso pasa sin ejercitar la iteración.
+#   9. FQDN cuyas direcciones fallan todas -> REP 05 con BND 0.0.0.0:0
+#  10. SIGTERM -> el proxy termina con 0 (bajo valgrind: sin errores ni leaks)
 set -u
 
 BIN=${1:-bin/socks5d}
 PORT=${2:-1080}
 MODE=${3:-}
 ORIGIN_PORT=${ORIGIN_PORT:-$((PORT + 17000))}
+ORIGIN4_PORT=${ORIGIN4_PORT:-$((ORIGIN_PORT + 1))}
 ADMIN_PORT=${ADMIN_PORT:-$((PORT + 7000))}
 
 fail=0
@@ -37,9 +44,10 @@ tmp=$(mktemp -d)
 proxy_pid=
 origin_pid=
 origin4_pid=
+only4_pid=
 
 cleanup() {
-    for p in $(jobs -p) $origin_pid $origin4_pid $proxy_pid; do
+    for p in $(jobs -p) $origin_pid $origin4_pid $only4_pid $proxy_pid; do
         kill "$p" 2>/dev/null
     done
     wait 2>/dev/null
@@ -87,6 +95,10 @@ origin_pid=$!
 python3 -m http.server "$ORIGIN_PORT" --bind 127.0.0.1 -d "$tmp/www" \
     >/dev/null 2>&1 &
 origin4_pid=$!
+# solo IPv4: para el caso de varias direcciones con una caída
+python3 -m http.server "$ORIGIN4_PORT" --bind 127.0.0.1 -d "$tmp/www" \
+    >/dev/null 2>&1 &
+only4_pid=$!
 
 # ---------------------------------------------------------------- proxy
 if [ "$MODE" = valgrind ]; then
@@ -100,6 +112,7 @@ proxy_pid=$!
 
 wait_port ::1 "$ORIGIN_PORT"   || { bad "el origin no levantó en [::1]:$ORIGIN_PORT (¿hay IPv6?)"; exit 1; }
 wait_port 127.0.0.1 "$ORIGIN_PORT" || { bad "el origin no levantó en 127.0.0.1:$ORIGIN_PORT"; exit 1; }
+wait_port 127.0.0.1 "$ORIGIN4_PORT" || { bad "el origin no levantó en 127.0.0.1:$ORIGIN4_PORT"; exit 1; }
 wait_port 127.0.0.1 "$PORT"    || { bad "el proxy no levantó en $PORT"; exit 1; }
 echo "proxy pid $proxy_pid en :$PORT, origin en [::1]:$ORIGIN_PORT${MODE:+, $MODE}"
 
@@ -183,7 +196,32 @@ else
     bad "FQDN de a un byte: cabecera '$head'"
 fi
 
-# ---------------------------------------------------------------- 8. SIGTERM
+# ---------------------------------------------------------------- 8. una caída
+order=$(python3 -c 'import socket; print(" ".join(a[4][0] for a in socket.getaddrinfo("localhost", 80, type=socket.SOCK_STREAM)))')
+if [ "${order%% *}" = "::1" ]; then
+    why="localhost -> $order: falla ::1 y conecta por 127.0.0.1"
+else
+    why="localhost -> $order: no ejercita la iteración en esta máquina"
+fi
+got=$(curl -sS -m 10 --socks5-hostname "127.0.0.1:$PORT" "http://localhost:$ORIGIN4_PORT/index.txt" 2>&1)
+if [ "$got" = "hola-mundo" ]; then
+    ok "FQDN con una dirección caída ($why)"
+else
+    bad "FQDN con una dirección caída ($why): '$got'"
+fi
+
+# ---------------------------------------------------------------- 9. todas caídas
+# un puerto cerrado en ::1 y en 127.0.0.1: se bindea uno efímero dual-stack y se lo suelta
+closed=$(python3 -c 'import socket; s=socket.socket(socket.AF_INET6); s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0); s.bind(("::",0)); print(s.getsockname()[1]); s.close()')
+got=$(printf "\x05\x01\x00\x05\x01\x00\x03\x09localhost$(port_bytes "$closed")" \
+      | nc -w 5 127.0.0.1 "$PORT" | hex)
+if [ "$got" = "05000505000100000000""0000" ]; then
+    ok "FQDN con todas sus direcciones caídas: REP 05 con BND 0.0.0.0:0 ($order)"
+else
+    bad "FQDN con todas sus direcciones caídas: esperaba 0500 0505000100000000 0000, llegó '$got'"
+fi
+
+# ---------------------------------------------------------------- 10. SIGTERM
 proxy_alive || bad "el proxy murió durante las pruebas"
 kill -TERM "$proxy_pid"
 wait "$proxy_pid"; rc=$?

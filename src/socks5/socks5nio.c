@@ -242,8 +242,7 @@ struct connecting {
     const int             *client_fd;
     int                   *origin_fd;
     /** apunta al `status' de request_st */
-    enum socks5_rep       *status;
-    // TODO(etapa-2): addrinfo actual, para probar la siguiente ante fallo.
+    enum socks5_rep *status;
 };
 
 /**
@@ -302,8 +301,11 @@ struct socks5 {
      * se libera con el job pendiente, socks5_destroy lo abandona.
      */
     struct resolv_job *resolv_job;
-    // TODO(etapa-2): el addrinfo actual (origin_resolution_current) para
-    // iterar.
+    /**
+     * dirección de `origin_resolution' a la que se está conectando. NULL si
+     * el destino fue una IP literal (no hay otras para probar).
+     */
+    struct addrinfo *origin_resolution_current;
 
     /** maquinas de estados */
     struct state_machine          stm;
@@ -817,20 +819,19 @@ connecting_client_interest(struct socks5 *s) {
 }
 
 /**
- * crea el socket al origin y arranca el connect no bloqueante. Si queda en
- * curso registra origin_fd con OP_WRITE y pasa a CONNECTING; si falla de
- * entrada responde con el REP del errno.
+ * crea el socket a `origin_addr' y arranca el connect no bloqueante. Si
+ * queda en curso registra origin_fd con OP_WRITE.
+ *
+ * @return 0 si el connect quedó en curso, o el errno con el que falló de
+ *         entrada (-1 si falló algo propio, como registrar el fd: REP 01)
  */
-static unsigned
-request_connect(struct selector_key *key) {
-    struct socks5     *s   = ATTACHMENT(key);
-    enum socks5_rep    rep = SOCKS5_REP_GENERAL_FAILURE;
+static int origin_try_connect(fd_selector sel, struct socks5 *s) {
+    int err = -1;
 
     const int fd = socket(s->origin_addr.ss_family, SOCK_STREAM, IPPROTO_TCP);
     if(fd == -1) {
         // p. ej. EAFNOSUPPORT: destino IPv6 en un host sin IPv6
-        rep = errno_to_rep(errno);
-        goto fail;
+        return errno;
     }
     if(selector_fd_set_nio(fd) == -1) {
         goto fail;
@@ -840,35 +841,70 @@ request_connect(struct selector_key *key) {
     // dará 0.
     if(-1 == connect(fd, (const struct sockaddr *) &s->origin_addr,
                      s->origin_addr_len) && EINPROGRESS != errno) {
-        rep = errno_to_rep(errno);
+        err = errno;
         goto fail;
     }
-    if(SELECTOR_SUCCESS != selector_register(key->s, fd, &socks5_handler,
-                                             OP_WRITE, s)) {
+    if (SELECTOR_SUCCESS != selector_register(sel, fd, &socks5_handler, OP_WRITE, s)) {
         goto fail;
     }
-    // desde acá origin_fd es del selector: lo cierra socksv5_done
+    // desde acá origin_fd es del selector: lo cierra socksv5_done (u
+    // origin_close si se pasa a la próxima dirección)
     s->origin_fd = fd;
     s->references++;
-
-    s->orig.conn = (struct connecting) {
-        .wb        = s->client.request.wb,
-        .client_fd = &s->client_fd,
-        .origin_fd = &s->origin_fd,
-        .status    = &s->client.request.status,
-    };
-    // mientras se conecta se sigue leyendo al cliente (ver CONNECTING)
-    if(SELECTOR_SUCCESS != selector_set_interest_key(key,
-                                            connecting_client_interest(s))) {
-        return ERROR;
-    }
-    return CONNECTING;
+    return 0;
 
 fail:
-    if(fd != -1) {
-        close(fd);              // nunca se registró
+    close(fd); // nunca se registró
+    return err;
+}
+
+/**
+ * pasa `origin_addr' a la próxima dirección del FQDN.
+ * @return false si el destino era una IP literal o no quedan direcciones
+ */
+static bool origin_next(struct socks5 *s) {
+    if (s->origin_resolution_current == NULL || s->origin_resolution_current->ai_next == NULL) {
+        return false;
     }
-    return request_reply_error(key, rep);
+    s->origin_resolution_current = s->origin_resolution_current->ai_next;
+    memcpy(&s->origin_addr, s->origin_resolution_current->ai_addr,
+           s->origin_resolution_current->ai_addrlen);
+    s->origin_addr_len = s->origin_resolution_current->ai_addrlen;
+    return true;
+}
+
+/**
+ * conecta al origin probando, mientras falle de entrada, las direcciones
+ * que queden del FQDN (consigna: si una no está disponible, intentar con
+ * otras). Si alguna queda en curso pasa a CONNECTING; si fallan todas
+ * responde el REP del último error.
+ *
+ * No usa el selector_key del evento: se llama desde client_fd (REQUEST_READ,
+ * RESOLV) y desde origin_fd (CONNECTING, tras un connect fallido).
+ */
+static unsigned origin_connect(fd_selector sel, struct socks5 *s) {
+    struct request_st *d = &s->client.request;
+    int                err;
+
+    do {
+        err = origin_try_connect(sel, s);
+        if (0 == err) {
+            s->orig.conn = (struct connecting){
+                .wb        = d->wb,
+                .client_fd = &s->client_fd,
+                .origin_fd = &s->origin_fd,
+                .status    = &d->status,
+            };
+            // mientras se conecta se sigue leyendo al cliente (ver CONNECTING)
+            if (SELECTOR_SUCCESS !=
+                selector_set_interest(sel, s->client_fd, connecting_client_interest(s))) {
+                return ERROR;
+            }
+            return CONNECTING;
+        }
+    } while (origin_next(s));
+
+    return request_reply(sel, s->client_fd, d->wb, &d->status, errno_to_rep(err), NULL);
 }
 
 /**
@@ -906,13 +942,13 @@ request_process(struct selector_key *key, const enum request_state st) {
             memcpy(&s->origin_addr, &d->request.dest_addr.ipv4,
                    sizeof(d->request.dest_addr.ipv4));
             s->origin_addr_len = sizeof(d->request.dest_addr.ipv4);
-            return request_connect(key);
+            return origin_connect(key->s, s);
         case SOCKS5_ATYP_IPV6:
             // el parser ya dejó familia, dirección y puerto; flowinfo y
             // scope_id en 0 (request_parser_init limpia el request)
             memcpy(&s->origin_addr, &d->request.dest_addr.ipv6, sizeof(d->request.dest_addr.ipv6));
             s->origin_addr_len = sizeof(d->request.dest_addr.ipv6);
-            return request_connect(key);
+            return origin_connect(key->s, s);
         case SOCKS5_ATYP_DOMAINNAME:
             return request_resolv(key);
         default:
@@ -991,7 +1027,8 @@ request_read(struct selector_key *key) {
  */
 static unsigned
 connecting_write(struct selector_key *key) {
-    struct connecting *d = &ATTACHMENT(key)->orig.conn;
+    struct socks5     *s = ATTACHMENT(key);
+    struct connecting *d = &s->orig.conn;
 
     int       err = 0;
     socklen_t len = sizeof(err);
@@ -1014,7 +1051,18 @@ connecting_write(struct selector_key *key) {
         return ERROR;
     }
     if(0 != err) {
-        // TODO(etapa-2): probar la siguiente addrinfo antes de rendirse.
+        if (origin_next(s)) {
+            // quedan direcciones del FQDN: se descarta este intento. El
+            // unregister suelta la referencia de este fd (socksv5_close).
+            const int fd = s->origin_fd;
+            s->origin_fd = -1;
+            if (SELECTOR_SUCCESS != selector_unregister_fd(key->s, fd)) {
+                return ERROR;
+            }
+            close(fd);
+            // `key' (el fd viejo) ya no vale
+            return origin_connect(key->s, s);
+        }
         return request_reply(key->s, *d->client_fd, d->wb, d->status,
                              errno_to_rep(err), NULL);
     }
@@ -1082,11 +1130,11 @@ static unsigned resolv_block(struct selector_key *key) {
         return request_reply_error(key, rep);
     }
     // la lista es de la conexión: la libera socks5_destroy
-    s->origin_resolution = res;
+    s->origin_resolution         = res;
+    s->origin_resolution_current = res;
     memcpy(&s->origin_addr, res->ai_addr, res->ai_addrlen);
     s->origin_addr_len = res->ai_addrlen;
-    // TODO(etapa-2): si falla, probar la siguiente dirección (paso 5)
-    return request_connect(key);
+    return origin_connect(key->s, s);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -217,8 +217,14 @@ código de la cátedra:
   fd.
 - `socks5_destroy`: si la conexión se libera con una resolución pendiente,
   la abandona (`resolv_abandon`).
-- `request_connect`: si `socket()` falla el REP sale de `errno_to_rep`
-  (antes siempre 01).
+- `request_connect(key)` pasa a `origin_connect(selector, s)` +
+  `origin_try_connect` + `origin_next`: no depende del fd que disparó el
+  evento (se llama desde client_fd y desde origin_fd) y prueba la próxima
+  dirección del FQDN mientras el connect falle de entrada. Si `socket()`
+  falla el REP sale de `errno_to_rep` (antes siempre 01).
+- `connecting_write`: si el connect falla y quedan direcciones, desregistra
+  y cierra ese origin_fd y sigue con la próxima (consigna §3.4); antes
+  respondía el error de la primera.
 
 ## Warnings corregidos (gcc 14.2, `-std=c11 -pedantic -Wall -Wextra`)
 

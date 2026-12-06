@@ -493,6 +493,14 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
     pasa a ATYP desconocido (05) → REP 08. Helgrind sobre `resolv_test`: sin carreras (solo el falso
     positivo de glibc "exiting thread still holds 1 lock" en `pthread_kill`).
     No se agregó `origin_domain` a `struct socks5`: el FQDN sigue disponible en el request (ver §5).
+  - [x] Paso 5: iteración de direcciones (consigna §3.4). `origin_connect(selector, s)` reemplaza a
+    `request_connect(key)` (se llama desde client_fd y desde origin_fd): prueba en loop mientras el connect
+    falle de entrada; si falla en CONNECTING (`SO_ERROR`), `connecting_write` desregistra y cierra ese fd y
+    sigue con `origin_next`. Si fallan todas, REP del **último** error. `s->origin_resolution_current` es
+    NULL para IP literales. `etapa2.sh`: 10 casos (una dirección caída, todas caídas → REP 05). El caso
+    "una caída" solo ejercita la iteración si `localhost` resuelve primero a `::1` (en el contenedor sí, en
+    la VM no: resuelve solo a 127.0.0.1); el script lo dice en la salida. Verificado también en la VM
+    aarch64 (puerto 2080: en la VM suele haber un `socks5d` de prueba ocupando el 1080).
 - [x] Etapa 3 (cerrada 2026-12-05, rama `etapa-3-auth` → `main`): users + auth
   RFC 1929. Hito `curl --socks5 juan:1234@127.0.0.1:1080 ...` ok; `--socks5-hostname` queda para la etapa 2 (FQDN).
   - `users.{c,h}` (tabla de 64, contrato `admin_ops`), `auth.{c,h}` (parser + marshall, patrón `hello`),
@@ -551,7 +559,7 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   `CONFIG`/`SET` de `buffer_size` y `linger_timeout` en caliente, cliente `bin/client`, autenticación
   usuario/contraseña (RFC 1929) exigida cuando hay `-u`, usuarios en caliente por el admin (`USERS`, `ADDUSER`,
   `DELUSER`, `PASSWD`).
-- Qué no: iterar las direcciones de un FQDN (solo prueba la primera), timeout de connect y de inactividad (solo hay plazo tras un error), log,
+- Qué no: timeout de connect y de inactividad (solo hay plazo tras un error), log,
   métricas (y por eso `STATS` responde 503), informe.
 - Verificado en las dos arquitecturas (x86_64 y VM aarch64) al cierre de la Etapa 3; repetir al cerrar cada
   etapa (ver §7).
