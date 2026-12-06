@@ -336,6 +336,10 @@ Detalle, alternativas y complicaciones en `docs/etapa6.md`.
 - `main.c` (pasos 3 y 5): después de `socksv5_sweep`, `admin_sweep`
   (inactividad de las sesiones de admin) y `passive_retry` (reintento del
   accept pausado por `EMFILE`/`ENFILE`).
+- `main.c` (paso 6): `Listening on` y `Management on` a stderr (stdout es
+  solo para el registro de acceso); el handler de SIGTERM escribe con
+  `write(2)` a stderr (el esqueleto hacía `printf`, que no es
+  async-signal-safe, a stdout) y `done` es `volatile sig_atomic_t`.
 - `args.c` (paso 5): `-a` exige además bytes 0x21-0x7E en usuario y clave
   (`admin_token`), lo que el protocolo de admin acepta como argumento de
   `AUTH`; con otros bytes el servidor arrancaba con un admin imposible de

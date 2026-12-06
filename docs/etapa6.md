@@ -209,6 +209,15 @@ espacio, un acento o un control en la credencial, el servidor arrancaba con un a
 autenticar. Ahora sale con 1 y el motivo. Solo para `-a`: los usuarios del proxy (`-u`) siguen el RFC 1929,
 que admite cualquier octeto.
 
+### 1.6 stdout solo para el registro de acceso
+
+`Listening on TCP ...`, `Management on TCP ...` y el `signal 15, cleaning up and exiting` del handler de
+SIGTERM salen por **stderr**. stdout queda solo para el registro de acceso (una línea por request), así se
+puede redirigir a un archivo o a un procesador de logs sin filtrar nada. El handler de la señal además
+pasa de `printf` (que no es async-signal-safe: si la señal cae dentro de otro `printf`, el del registro,
+puede corromper el buffer de stdio) a un `write(2)` sobre stderr, y la bandera `done` pasa a
+`volatile sig_atomic_t` (el único tipo que C11 garantiza para escribir desde un handler).
+
 ## 2. Cambios hechos
 
 ### Paso 1: `poll` en vez de `select`
@@ -361,6 +370,18 @@ segundo sigue abierta 6 s; con 8 sesiones abiertas la 9.ª recibe `-ERR 429` y s
 siguiente recibe `+OK`. Y cuatro casos de `-a` inválido (usuario vacío, espacio en la clave, byte no ASCII,
 256 bytes) que terminan con exit 1. Los unit tests de la sesión (`admin_test`, sin sockets) no cambian: lo
 nuevo está en la capa de conexión.
+
+### Paso 6: mensajes de arranque y de apagado a stderr
+
+Archivos: `src/server/main.c` (dos `fprintf(stdout, ...)` → `stderr`; handler con `write` y bandera
+`volatile sig_atomic_t`); `test/e2e/etapa1.sh` a `etapa5.sh` y `etapa6.sh`: la sección `--- stderr del
+proxy:` filtra esas líneas (si no, saldría siempre y la tabla de §4 espera que en las corridas con
+ASan/UBSan esté ausente o vacía). `smoke.sh` ya mostraba su stderr siempre y no cambia.
+
+Cómo se probó: `etapa6.sh`, sección stdout: un proxy que atiende un request (REP 05) y termina con
+SIGTERM deja exactamente una línea en stdout, con los 8 campos del registro y el tipo `A`; stderr tiene
+`Listening on TCP 127.0.0.1:<puerto>`, `Management on TCP 127.0.0.1:<admin>` y `signal 15, cleaning up and
+exiting`. `etapa1.sh` a `etapa5.sh` siguen ok (`etapa4.sh` lee el registro de stdout).
 
 ## 3. Complicaciones encontradas
 

@@ -42,6 +42,10 @@
 #  22. -a con un espacio en la clave: exit 1
 #  23. -a con un byte no ASCII: exit 1
 #  24. -a con usuario de 256 bytes: exit 1
+#   Salida estándar
+#  25. SIGTERM -> exit 0 (proxy de esta sección)
+#  26. stdout tiene solo la línea del registro de acceso (un request REP 05)
+#  27. Listening on, Management on y el aviso de SIGTERM salen por stderr
 set -u
 
 BIN=${1:-bin/socks5d}
@@ -66,6 +70,8 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
+
+STARTUP='^(Listening on|Management on) TCP |^signal [0-9]+, cleaning up and exiting$'
 
 ok()   { echo "ok   $*"; }
 bad()  { echo "FAIL $*"; fail=1; }
@@ -124,9 +130,10 @@ stop_proxy() {
             "$tmp/valgrind.log" | sed 's/^==[0-9]*== */     valgrind: /'
         [ $rc -ne 0 ] && cat "$tmp/valgrind.log"
     fi
-    if [ -s "$tmp/proxy.err" ]; then
+    # las líneas de arranque y de apagado van a stderr: no se muestran
+    if grep -qvE "$STARTUP" "$tmp/proxy.err" 2>/dev/null; then
         echo "--- stderr del proxy ($what):"
-        cat "$tmp/proxy.err"
+        grep -vE "$STARTUP" "$tmp/proxy.err"
     fi
 }
 
@@ -512,6 +519,35 @@ check_bad_admin "con usuario vacío" ":secreto"
 check_bad_admin "con un espacio en la clave" "admin:mi clave"
 check_bad_admin "con un byte no ASCII" $'admin:cl\xc3\xa1ve'
 check_bad_admin "con usuario de 256 bytes" "$(head -c 256 /dev/zero | tr '\0' a):secreto"
+
+# ================================================================ STDOUT
+# stdout es solo para el registro de acceso: un request (a un puerto
+# cerrado, REP 05) deja exactamente una línea ahí, y los mensajes de
+# arranque y de apagado salen por stderr
+start_proxy ""
+CLOSED=$((PORT + 27000))
+printf '\x05\x01\x00\x05\x01\x00\x01\x7f\x00\x00\x01'"$(port_bytes "$CLOSED")" \
+    | nc -w 3 127.0.0.1 "$PORT" > /dev/null
+sleep 0.5
+stop_proxy "stdout"
+
+# ---------------------------------------------------------------- 26. stdout
+nl=$(wc -l < "$tmp/proxy.out" | tr -d ' ')
+nf=$(awk -F'\t' '{ print NF " " $3 }' "$tmp/proxy.out")
+if [ "$nl" = 1 ] && [ "$nf" = "8 A" ]; then
+    ok "stdout: solo la línea del registro de acceso ($(cut -f 6-8 "$tmp/proxy.out" | tr '\t' ' '))"
+else
+    bad "stdout: $nl líneas, esperaba 1 del registro: '$(cat "$tmp/proxy.out")'"
+fi
+
+# ---------------------------------------------------------------- 27. stderr
+if grep -q "^Listening on TCP 127.0.0.1:$PORT\$" "$tmp/proxy.err" \
+   && grep -q "^Management on TCP 127.0.0.1:$ADMIN_PORT\$" "$tmp/proxy.err" \
+   && grep -q "^signal 15, cleaning up and exiting\$" "$tmp/proxy.err"; then
+    ok "stderr: Listening on, Management on y el aviso de SIGTERM"
+else
+    bad "stderr: '$(cat "$tmp/proxy.err")'"
+fi
 
 [ $fail -eq 0 ] && echo "== etapa6: todo ok" || echo "== etapa6: HUBO FALLAS"
 exit $fail
