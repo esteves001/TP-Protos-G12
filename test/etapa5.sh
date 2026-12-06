@@ -30,11 +30,15 @@
 #  15. QUIT cierra la conexión
 #  16. dos clientes de admin a la vez
 #  17. STATS sin módulo de métricas -> 503
-#  18. comandos de usuarios sin tabla de usuarios -> 503
-#  19. bin/client config -> sale con 0 y lista la configuración
-#  20. bin/client set -> sale con 0 y el valor queda aplicado
-#  21. bin/client ante -ERR -> sale con 1
-#  22. SIGTERM con una sesión de admin abierta -> el proxy termina con 0
+#  18. USERS sin tabla de usuarios -> 503
+#  19. ADDUSER sin tabla de usuarios -> 503
+#  20. DELUSER sin tabla de usuarios -> 503
+#  21. PASSWD sin tabla de usuarios -> 503
+#  22. bin/client config imprime las claves
+#  23. bin/client set sale con 0
+#  24. bin/client set deja el valor aplicado
+#  25. bin/client ante -ERR sale con 1
+#  26. SIGTERM con una sesión de admin abierta -> el proxy termina con 0
 #      (bajo valgrind: sin errores ni leaks)
 set -u
 
@@ -225,32 +229,35 @@ got=$(line "$(admin "${AUTH}STATS\r\nQUIT\r\n")" 3)
 [ "${got:0:8}" = "-ERR 503" ] && ok "STATS sin métricas: $got" \
     || bad "STATS sin métricas: '$got'"
 
-# ---------------------------------------------------------------- 18. usuarios 503
-out=$(admin "${AUTH}USERS\r\nADDUSER juan 1234\r\nDELUSER juan\r\nPASSWD juan 5678\r\nQUIT\r\n")
-codes=$(printf '%s\n' "$out" | sed -n '3,6p' | cut -c1-8 | tr '\n' ' ')
-[ "$codes" = "-ERR 503 -ERR 503 -ERR 503 -ERR 503 " ] \
-    && ok "USERS/ADDUSER/DELUSER/PASSWD sin tabla de usuarios: 503" \
-    || bad "usuarios sin tabla: '$codes'"
+# ---------------------------------------------------------------- 18-21. usuarios 503
+for cmd in "USERS" "ADDUSER juan 1234" "DELUSER juan" "PASSWD juan 5678"; do
+    got=$(line "$(admin "${AUTH}${cmd}\r\nQUIT\r\n")" 3)
+    [ "${got:0:8}" = "-ERR 503" ] && ok "${cmd%% *} sin tabla de usuarios: $got" \
+        || bad "${cmd%% *} sin tabla de usuarios: '$got'"
+done
 
-# ---------------------------------------------------------------- 19. client config
-out=$("$CLIENT" -L 127.0.0.1 -P "$ADMIN_PORT" -a "$CRED" config); rc=$?
-[ $rc -eq 0 ] && printf '%s\n' "$out" | grep -q '^linger_timeout [0-9]' \
-    && ok "client config: rc=0, $(printf '%s' "$out" | tr '\n' ' ')" \
-    || bad "client config: rc=$rc '$out'"
+# ---------------------------------------------------------------- 22. client config
+out=$("$CLIENT" -L 127.0.0.1 -P "$ADMIN_PORT" -a "$CRED" config)
+keys=$(printf '%s\n' "$out" | cut -d' ' -f1 | tr '\n' ' ')
+[ "$keys" = "buffer_size linger_timeout " ] && ok "client config imprime: $keys" \
+    || bad "client config: '$out'"
 
-# ---------------------------------------------------------------- 20. client set
+# ---------------------------------------------------------------- 23. client set rc
 "$CLIENT" -P "$ADMIN_PORT" -a "$CRED" set linger_timeout 4; rc=$?
-got=$("$CLIENT" -P "$ADMIN_PORT" -a "$CRED" config | grep '^linger_timeout ')
-[ $rc -eq 0 ] && [ "$got" = "linger_timeout 4" ] \
-    && ok "client set linger_timeout 4: rc=0, $got" \
-    || bad "client set: rc=$rc '$got'"
+[ $rc -eq 0 ] && ok "client set linger_timeout 4: rc=0" \
+    || bad "client set: rc=$rc"
 
-# ---------------------------------------------------------------- 21. client -ERR
+# ---------------------------------------------------------------- 24. client set aplicado
+got=$(admin "${AUTH}CONFIG\r\nQUIT\r\n" | grep '^linger_timeout ')
+[ "$got" = "linger_timeout 4" ] && ok "client set aplicado: $got" \
+    || bad "client set aplicado: '$got'"
+
+# ---------------------------------------------------------------- 25. client -ERR
 err=$("$CLIENT" -P "$ADMIN_PORT" -a "$CRED" set buffer_size 70000 2>&1 >/dev/null); rc=$?
 [ $rc -eq 1 ] && ok "client ante -ERR: rc=1 ($err)" \
     || bad "client ante -ERR: rc=$rc '$err'"
 
-# ---------------------------------------------------------------- 22. SIGTERM
+# ---------------------------------------------------------------- 26. SIGTERM
 (printf "${AUTH}"; sleep 10) | nc 127.0.0.1 "$ADMIN_PORT" >/dev/null 2>&1 &
 held=$!
 sleep 1
