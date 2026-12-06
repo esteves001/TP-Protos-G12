@@ -34,6 +34,20 @@ struct resolv_job {
     /** protegidos por `mutex' */
     bool finished;
     bool abandoned;
+
+    /** el thread que lo resuelve (para marcarlo terminado) */
+    struct thread_node *thread;
+};
+
+/**
+ * un thread de resolución, desde que se crea hasta que se lo recoge con
+ * pthread_join (ver reap_done). Lista protegida por `mutex'.
+ */
+struct thread_node {
+    pthread_t           tid;
+    /** pasó thread_done: ya no toca nada nuestro, pthread_join vuelve enseguida */
+    bool                done;
+    struct thread_node *next;
 };
 
 /**
@@ -43,12 +57,22 @@ struct resolv_job {
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /**
- * threads de resolución vivos (protegido por `mutex'). resolv_shutdown
- * espera, con `idle', a que llegue a 0.
+ * threads de resolución que todavía no pasaron thread_done (protegido por
+ * `mutex'). resolv_shutdown espera, con `idle', a que llegue a 0.
  */
 static unsigned       live = 0;
 static pthread_cond_t idle;
 static pthread_once_t idle_once = PTHREAD_ONCE_INIT;
+
+/**
+ * threads creados y no recogidos todavía, terminados o no (protegido por
+ * `mutex'). Son joinables: un thread detached libera su TLS y el estado del
+ * resolver de glibc *después* de retornar, y si el proceso salía en ese
+ * instante valgrind lo marcaba como "possibly lost" (pasaba 1 de cada N en
+ * resolv_test en la VM). pthread_join vuelve recién cuando el thread
+ * terminó del todo, así que cierra esa ventana.
+ */
+static struct thread_node *threads = NULL;
 
 /** `idle' mide el tope con CLOCK_MONOTONIC: no salta con cambios de hora */
 static void idle_init(void) {
@@ -60,9 +84,44 @@ static void idle_init(void) {
 }
 
 /** el thread ya no toca nada compartido. Con `mutex' tomado. */
-static void thread_done(void) {
+static void thread_done(struct thread_node *t) {
+    t->done = true;
     if (--live == 0) {
         pthread_cond_broadcast(&idle);
+    }
+}
+
+/**
+ * recoge (pthread_join) los threads que ya pasaron thread_done y libera
+ * sus nodos. Solo desde el thread del selector. El join no espera a nada
+ * externo: lo que le queda al thread es el epílogo de glibc (liberar su
+ * TLS), sin I/O ni locks nuestros. Los que siguen en getaddrinfo quedan en
+ * la lista para la próxima.
+ */
+static void reap_done(void) {
+    struct thread_node *done = NULL;
+
+    // se sacan de la lista con el mutex y se joinean sin él: un thread que
+    // termina mientras tanto no tiene que esperar a los join
+    pthread_mutex_lock(&mutex);
+    struct thread_node **p = &threads;
+    while (*p != NULL) {
+        struct thread_node *t = *p;
+        if (t->done) {
+            *p      = t->next;
+            t->next = done;
+            done    = t;
+        } else {
+            p = &t->next;
+        }
+    }
+    pthread_mutex_unlock(&mutex);
+
+    while (done != NULL) {
+        struct thread_node *t = done;
+        done                  = t->next;
+        pthread_join(t->tid, NULL);
+        free(t);
     }
 }
 
@@ -93,8 +152,9 @@ static void *resolv_thread(void *arg) {
     if (job->abandoned) {
         // la conexión se fue: nadie va a retirar el resultado
         job->result = res;
+        struct thread_node *t = job->thread;
         job_free(job);
-        thread_done();
+        thread_done(t);
         pthread_mutex_unlock(&mutex);
         return NULL;
     }
@@ -108,7 +168,7 @@ static void *resolv_thread(void *arg) {
     if (SELECTOR_SUCCESS != selector_notify_block(job->selector, job->fd, job->data)) {
         fprintf(stderr, "resolv: no se pudo avisar al selector\n");
     }
-    thread_done();
+    thread_done(job->thread);
     pthread_mutex_unlock(&mutex);
     // desde acá el job es del thread del selector: no tocarlo más
     return NULL;
@@ -116,22 +176,26 @@ static void *resolv_thread(void *arg) {
 
 struct resolv_job *resolv_start(fd_selector s, int fd, void *data, const char *host,
                                 in_port_t port) {
+    pthread_once(&idle_once, idle_init);
+    // los threads de resoluciones anteriores que ya terminaron se recogen
+    // acá, así no se acumulan zombies entre apagados
+    reap_done();
+
     struct resolv_job *job = calloc(1, sizeof(*job));
     if (job == NULL) {
+        return NULL;
+    }
+    struct thread_node *t = calloc(1, sizeof(*t));
+    if (t == NULL) {
+        free(job);
         return NULL;
     }
     job->selector = s;
     job->fd       = fd;
     job->data     = data;
+    job->thread   = t;
     strncpy(job->host, host, sizeof(job->host) - 1);
     snprintf(job->port, sizeof(job->port), "%u", (unsigned)ntohs(port));
-
-    pthread_attr_t attr;
-    if (0 != pthread_attr_init(&attr)) {
-        free(job);
-        return NULL;
-    }
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
 
     // el thread nace con todas las señales bloqueadas: SIGTERM/SIGINT y el
     // aviso del selector tienen que llegarle al thread del selector, que es
@@ -140,20 +204,24 @@ struct resolv_job *resolv_start(fd_selector s, int fd, void *data, const char *h
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &old);
 
-    pthread_once(&idle_once, idle_init);
+    // antes de crearlo: el thread puede terminar enseguida y marcar el nodo
     pthread_mutex_lock(&mutex);
-    live++; // antes de crearlo: el thread puede terminar enseguida
+    live++;
+    t->next = threads;
+    threads = t;
     pthread_mutex_unlock(&mutex);
 
-    pthread_t tid;
-    const int err = pthread_create(&tid, &attr, resolv_thread, job);
+    // joinable (attr NULL): lo recoge reap_done. El tid lo escribe
+    // pthread_create y solo lo lee el thread del selector, al joinear.
+    const int err = pthread_create(&t->tid, NULL, resolv_thread, job);
 
     pthread_sigmask(SIG_SETMASK, &old, NULL);
-    pthread_attr_destroy(&attr);
     if (err != 0) {
         pthread_mutex_lock(&mutex);
         live--;
+        threads = t->next; // es el primero: se acaba de encolar
         pthread_mutex_unlock(&mutex);
+        free(t);
         free(job);
         return NULL;
     }
@@ -203,5 +271,10 @@ bool resolv_shutdown(const unsigned seconds) {
     }
     const bool all_done = (live == 0);
     pthread_mutex_unlock(&mutex);
+
+    // los que pasaron thread_done se joinean: cuando vuelve, terminaron del
+    // todo (TLS liberado). Si venció el tope, los que siguen en getaddrinfo
+    // quedan en la lista y el proceso sale igual.
+    reap_done();
     return all_done;
 }
