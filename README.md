@@ -20,19 +20,21 @@ Flags: `-std=c11 -pedantic -Wall -Wextra -D_POSIX_C_SOURCE=200809L`. Compila sin
 Las dependencias entre `.c` y headers se generan solas (`-MMD -MP`).
 
 Dependencias (Ubuntu): `build-essential git valgrind check pkg-config curl netcat-openbsd iperf3 xxd python3`
-(`python3` solo lo usan `test/e2e/etapa1.sh`, `test/e2e/etapa2.sh`, `test/e2e/etapa3.sh` y `test/e2e/etapa5.sh`).
+(`python3` solo lo usan `test/e2e/etapa1.sh`, `test/e2e/etapa2.sh`, `test/e2e/etapa3.sh`, `test/e2e/etapa4.sh` y `test/e2e/etapa5.sh`).
 Target: Linux. macOS no es target.
 
 ## Verificar
 
 ```sh
-make test                                   # tests unitarios (admin, admin_parser, buffer, config, hello, netutils,
-                                            # parser, parser_utils, request, selector, stm)
+make test                                   # tests unitarios (admin, admin_parser, auth, buffer, config, hello, log,
+                                            # metrics, netutils, parser, parser_utils, passive, request, resolv,
+                                            # selector, stm, users)
 test/e2e/smoke.sh bin/socks5d 1080              # humo: hello 05 01 00 → 05 00; 05 01 02 → 05 FF; SIGTERM → exit 0
 test/e2e/smoke.sh bin/socks5d 1080 "valgrind --leak-check=full --error-exitcode=1"
 test/e2e/etapa1.sh bin/socks5d 1080 [valgrind]  # proxy contra un origin local (python3 -m http.server)
 test/e2e/etapa2.sh bin/socks5d 1080 [valgrind]  # destinos IPv6 y FQDN (origin en ::1 y 127.0.0.1); necesita loopback IPv6
 test/e2e/etapa3.sh bin/socks5d 1080 [valgrind]  # autenticación usuario/contraseña (-u juan:1234) y usuarios en caliente
+test/e2e/etapa4.sh bin/socks5d 1080 [valgrind]  # registro de acceso en stdout y métricas por STATS
 test/e2e/etapa5.sh bin/socks5d 1080 [valgrind]  # protocolo de admin en :8080 (puerto + 7000) y bin/client
 make clean && make debug && make test       # tests unitarios con ASan/UBSan; después los scripts de nuevo
 ```
@@ -77,7 +79,34 @@ que el servidor. Imprime los datos en stdout y los errores en stderr. Sale con 0
 El protocolo es texto por líneas y también se puede usar a mano con `nc 127.0.0.1 8080` (ver
 `docs/protocolo-admin.txt`). Los cambios de usuarios (`adduser`, `deluser`, `passwd`) aplican a las conexiones
 nuevas; las ya autenticadas siguen hasta que terminan. La tabla admite hasta 64 usuarios (`USERS_MAX`).
-Mientras no esté la etapa de métricas, `stats` responde `-ERR 503`.
+
+### Métricas y registro de acceso
+
+`stats` (o `STATS` a mano) lista una métrica por línea, `nombre valor`. Son volátiles (se pierden al
+reiniciar) y las cuenta solo el thread del selector:
+
+| Métrica | Qué cuenta |
+|---|---|
+| `historic_connections` | conexiones SOCKS aceptadas desde el arranque |
+| `current_connections` | conexiones SOCKS vivas en este momento |
+| `max_concurrent_connections` | máximo que alcanzó `current_connections` |
+| `bytes_transferred` | bytes copiados entre clientes y orígenes, en ambos sentidos |
+| `bytes_client_to_origin`, `bytes_origin_to_client` | lo mismo, por sentido |
+| `requests_succeeded`, `requests_failed` | requests respondidos con REP 00 / con otro REP |
+| `auth_failures` | autenticaciones usuario/contraseña rechazadas |
+
+El registro de acceso va a **stdout**, una línea por request respondido (al enviar el reply), con campos
+separados por tabulador:
+
+```
+2026-12-06T18:00:00Z	juan	A	127.0.0.1	54321	example.com	80	0
+```
+
+fecha ISO 8601 (UTC) · usuario (`-` si no hubo autenticación) · tipo de registro (`A` = acceso) · ip y
+puerto del cliente · destino tal como lo pidió el cliente (FQDN o IP literal; `-` si el ATYP no se entendió) ·
+puerto destino · REP con el que se respondió (0 = conectó; RFC 1928 §6). Los bytes de control del usuario y
+del FQDN se reemplazan por `?`. Los mensajes de diagnóstico van a stderr. Para guardarlo:
+`./bin/socks5d ... >> access.log`.
 
 Probar a mano:
 
@@ -94,7 +123,7 @@ curl --socks5 127.0.0.1:1080 http://1.1.1.1                           # IP direc
 | Headers, con las mismas carpetas que `src/` | `include/<subsistema>/` |
 | Cliente del protocolo de admin | `client/` |
 | Tests libcheck | `test/unit/` |
-| Pruebas de punta a punta (`smoke.sh`, `etapa1.sh`, `etapa2.sh`, `etapa3.sh`, `etapa5.sh`) | `test/e2e/` |
+| Pruebas de punta a punta (`smoke.sh`, `etapa1.sh`, `etapa2.sh`, `etapa3.sh`, `etapa4.sh`, `etapa5.sh`) | `test/e2e/` |
 | Cambios hechos al esqueleto de la cátedra | `docs/cambios-esqueleto.md` |
 | Especificación protocolo de admin | `docs/protocolo-admin.txt` |
 | Informe | `docs/informe.pdf` |

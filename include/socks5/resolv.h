@@ -13,9 +13,9 @@
  *            selector.
  *
  * getaddrinfo(3) bloquea, así que no puede correr en el thread del
- * selector. `resolv_start' lanza un thread (detached) que resuelve y, al
- * terminar, avisa con selector_notify_block(selector, fd, data). El
- * resultado se retira con `resolv_take' desde el handle_block del fd.
+ * selector. `resolv_start' lanza un thread que resuelve y, al terminar,
+ * avisa con selector_notify_block(selector, fd, data). El resultado se
+ * retira con `resolv_take' desde el handle_block del fd.
  *
  * El thread nunca toca el estado de la conexión: `data' solo identifica
  * al dueño frente al selector. Quién libera el job lo decide un mutex:
@@ -30,10 +30,17 @@
  * Todas las funciones salvo el thread interno se llaman solo desde el
  * thread del selector.
  *
+ * Los threads son joinables y se recogen con pthread_join desde el thread
+ * del selector: en `resolv_start' los que ya terminaron (así no se acumulan
+ * zombies) y en `resolv_shutdown' todos. Un join solo se hace sobre un
+ * thread que ya avisó que terminó, así que no espera a nada externo: lo que
+ * le queda es el epílogo de glibc. Con threads detached el proceso podía
+ * salir mientras glibc liberaba el TLS y el estado del resolver del thread,
+ * y valgrind lo reportaba como "possibly lost" de forma intermitente.
+ *
  * Al apagar el servidor, `resolv_shutdown' espera (con tope) a que
  * terminen los threads que siguen en getaddrinfo, para que el proceso no
- * termine con un thread a mitad de la consulta (valgrind lo reporta como
- * "possibly lost": su TLS y el estado del resolver de glibc).
+ * termine con un thread a mitad de la consulta.
  */
 struct resolv_job;
 
@@ -78,10 +85,8 @@ void resolv_abandon(struct resolv_job *job);
  * getaddrinfo no se puede interrumpir de forma segura (pthread_cancel no
  * garantiza que glibc libere lo suyo), por eso se espera en vez de matar.
  * El tope evita que un DNS que no contesta impida apagar el servidor.
- *
- * Ventana conocida: el thread descuenta justo antes de retornar, así que
- * entre ese momento y su salida completa pasan unas pocas instrucciones.
- * Cerrarla del todo exigiría threads joinables y pthread_join.
+ * Los threads que terminaron se joinean antes de volver: cuando retorna
+ * true, no queda ninguno ni a mitad de su salida.
  *
  * @return true si no quedó ninguno vivo, false si venció el tope
  */

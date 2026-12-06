@@ -32,6 +32,7 @@
 #include "users.h"
 #include "passive.h"
 #include "resolv.h"
+#include "metrics.h"
 
 #define N(x) (sizeof(x) / sizeof((x)[0]))
 
@@ -55,6 +56,12 @@ int
 main(const int argc, char **argv) {
     struct socks5args args;
     parse_args(argc, argv, &args);
+
+    // stdout lleva el registro de acceso, una línea por request: en modo
+    // línea cada una sale entera y en el acto aunque stdout sea un pipe o
+    // un archivo (si no, quedarían en el buffer de stdio hasta llenarlo).
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    metrics_init();
 
     // usuarios de -u: con al menos uno, el hello exige usuario/contraseña.
     // El admin puede agregar más en caliente (ADDUSER).
@@ -162,7 +169,7 @@ main(const int argc, char **argv) {
         .user_del    = users_del,
         .user_passwd = users_passwd,
         .user_at     = users_at,
-        .metric_at   = NULL,        // etapa 4
+        .metric_at   = metrics_at,
     };
     struct admin_server admin_server = {
         .ops  = &admin_ops,

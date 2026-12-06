@@ -302,6 +302,38 @@ START_TEST(test_selector_notify_block_unregistered_fd) {
 }
 END_TEST
 
+/*
+ * Regresión: selector_new dejaba `selector_thread' en 0 (memset) y recién
+ * selector_select lo asignaba. Un aviso que llegaba antes del primer select
+ * hacía pthread_kill(0, ...), que en glibc >= 2.34 desreferencia el
+ * pthread_t y mata el proceso con SIGSEGV (en glibc anteriores daba ESRCH
+ * y el aviso quedaba encolado sin señal). Pasaba en resolv_test cuando el
+ * thread de getaddrinfo terminaba antes de que el test llamara a
+ * selector_select por primera vez. En el servidor no se da (los threads
+ * nacen desde un handler, o sea dentro de un select), pero el selector no
+ * tiene por qué depender de eso.
+ *
+ * A diferencia de los tests anteriores, este NO asigna selector_thread a
+ * mano: con el código viejo muere por la señal.
+ */
+START_TEST(test_selector_notify_block_before_first_select) {
+    block_calls   = 0;
+    block_data    = NULL;
+    fd_selector s = selector_new(INITIAL_SIZE);
+    ck_assert_ptr_nonnull(s);
+
+    const int fd = 10;
+    ck_assert_uint_eq(SELECTOR_SUCCESS, selector_register(s, fd, &block_h, OP_NOOP, block_owner));
+    ck_assert_uint_eq(SELECTOR_SUCCESS, selector_notify_block(s, fd, block_owner));
+
+    handle_block_notifications(s);
+    ck_assert_uint_eq(1, block_calls);
+    ck_assert_ptr_eq(block_owner, block_data);
+
+    selector_destroy(s);
+}
+END_TEST
+
 /**
  * regresión: selector_fd_set_nio leía los flags con F_GETFD (flags del
  * descriptor, p. ej. FD_CLOEXEC) en vez de F_GETFL (flags de estado), y al
@@ -339,6 +371,7 @@ suite(void) {
     tcase_add_test(tc, test_selector_notify_block);
     tcase_add_test(tc, test_selector_notify_block_reused_fd);
     tcase_add_test(tc, test_selector_notify_block_unregistered_fd);
+    tcase_add_test(tc, test_selector_notify_block_before_first_select);
     suite_add_tcase(s, tc);
 
     return s;

@@ -29,7 +29,7 @@
 #  14. dos comandos en un mismo segmento -> dos respuestas en orden
 #  15. QUIT cierra la conexión
 #  16. dos clientes de admin a la vez
-#  17. STATS sin módulo de métricas -> 503
+#  17. STATS lista historic_connections, current_connections y bytes_transferred
 #  18. USERS sin usuarios cargados -> lista vacía
 #  19. ADDUSER -> +OK y USERS lo lista; repetido -> 409
 #  20. DELUSER inexistente -> 404; existente -> +OK
@@ -224,10 +224,17 @@ n2=$(grep -c '^buffer_size ' "$tmp/conc2.out")
 [ "$n1" = 1 ] && [ "$n2" = 1 ] && ok "dos clientes de admin a la vez" \
     || bad "dos clientes a la vez: $(cat "$tmp/conc1.out" "$tmp/conc2.out")"
 
-# ---------------------------------------------------------------- 17. STATS 503
-got=$(line "$(admin "${AUTH}STATS\r\nQUIT\r\n")" 3)
-[ "${got:0:8}" = "-ERR 503" ] && ok "STATS sin métricas: $got" \
-    || bad "STATS sin métricas: '$got'"
+# ---------------------------------------------------------------- 17. STATS
+# las métricas en sí se prueban en etapa4.sh; acá, que el admin las lista
+out=$(admin "${AUTH}STATS\r\nQUIT\r\n")
+if [ "$(line "$out" 3)" = "+OK" ] \
+   && printf '%s\n' "$out" | grep -q '^historic_connections [0-9][0-9]*$' \
+   && printf '%s\n' "$out" | grep -q '^current_connections [0-9][0-9]*$' \
+   && printf '%s\n' "$out" | grep -q '^bytes_transferred [0-9][0-9]*$'; then
+    ok "STATS lista historic_connections, current_connections y bytes_transferred"
+else
+    bad "STATS: '$(printf '%s' "$out" | tr '\n' '|')'"
+fi
 
 # ---------------------------------------------------------------- 18. USERS vacío
 out=$(admin "${AUTH}USERS\r\nQUIT\r\n")

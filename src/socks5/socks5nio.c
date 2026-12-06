@@ -23,6 +23,8 @@
 #include "resolv.h"
 #include "buffer.h"
 #include "config.h"
+#include "metrics.h"
+#include "log.h"
 
 #include "stm.h"
 #include "socks5nio.h"
@@ -235,16 +237,6 @@ struct request_st {
     enum socks5_rep        status;
 };
 
-/** usado por CONNECTING (origin_fd) */
-struct connecting {
-    /** donde se escribe el reply */
-    buffer                *wb;
-    const int             *client_fd;
-    int                   *origin_fd;
-    /** apunta al `status' de request_st */
-    enum socks5_rep *status;
-};
-
 /**
  * usado por COPY. Hay uno por fd: el del cliente lee a c2o y escribe
  * desde o2c; el del origin lee a o2c y escribe desde c2o.
@@ -323,9 +315,11 @@ struct socks5 {
         struct request_st         request;
         struct copy               copy;
     } client;
-    /** estados para el origin_fd */
+    /**
+     * estados para el origin_fd. CONNECTING no necesita nada propio: usa
+     * client.request (el reply va al mismo wb y el status es el del request).
+     */
     union {
-        struct connecting         conn;
         struct copy               copy;
     } orig;
 
@@ -445,6 +439,7 @@ socks5_destroy(struct socks5 *s) {
                 s->resolv_job = NULL;
             }
             active_remove(s);
+            metrics_connection_closed();
             if(pool_size < max_pool) {
                 if(s->origin_resolution != NULL) {
                     freeaddrinfo(s->origin_resolution);
@@ -697,6 +692,7 @@ auth_process(struct selector_key *key) {
         s->username[d->parser.ulen] = 0;
     } else {
         d->status = SOCKS5_USERPASS_FAILURE;
+        metrics_auth_failed();
     }
     if(-1 == auth_marshall(d->wb, d->status)) {
         return ERROR;
@@ -796,19 +792,30 @@ auth_write(struct selector_key *key) {
 /**
  * prepara el envío del reply: lo serializa en `wb' y pasa client_fd a
  * OP_WRITE. Se usa tanto desde client_fd (errores del request) como desde
- * origin_fd (resultado del connect).
+ * origin_fd (resultado del connect), por eso no toma el selector_key del
+ * evento.
+ *
+ * Acá se decide el REP, así que acá se escribe la línea del registro de
+ * acceso y se cuenta el request: es el último momento en que el request
+ * (con el FQDN tal como lo pidió el cliente) está entero, porque COPY pisa
+ * `client.request' (unión). Se registra lo que se va a responder, aunque el
+ * send del reply falle después.
  *
  * @param bnd BND.ADDR/BND.PORT del reply, o NULL para 0.0.0.0:0
  */
 static unsigned
-request_reply(fd_selector s, const int client_fd, buffer *wb,
-              enum socks5_rep *status, const enum socks5_rep rep,
+request_reply(fd_selector sel, struct socks5 *s, const enum socks5_rep rep,
               const struct sockaddr *bnd) {
-    *status = rep;
-    if(-1 == request_marshall(wb, rep, bnd)) {
+    struct request_st *d = &s->client.request;
+
+    d->status = rep;
+    log_access((const struct sockaddr *) &s->client_addr, s->username,
+               &d->request, rep);
+    metrics_request_replied(rep);
+    if(-1 == request_marshall(d->wb, rep, bnd)) {
         return ERROR;
     }
-    if(SELECTOR_SUCCESS != selector_set_interest(s, client_fd, OP_WRITE)) {
+    if(SELECTOR_SUCCESS != selector_set_interest(sel, s->client_fd, OP_WRITE)) {
         return ERROR;
     }
     return REQUEST_WRITE;
@@ -817,9 +824,7 @@ request_reply(fd_selector s, const int client_fd, buffer *wb,
 /** request_reply para cuando se está en client_fd y no hay BND */
 static unsigned
 request_reply_error(struct selector_key *key, const enum socks5_rep rep) {
-    struct socks5     *s = ATTACHMENT(key);
-    struct request_st *d = &s->client.request;
-    return request_reply(key->s, s->client_fd, d->wb, &d->status, rep, NULL);
+    return request_reply(key->s, ATTACHMENT(key), rep, NULL);
 }
 
 /**
@@ -897,18 +902,11 @@ static bool origin_next(struct socks5 *s) {
  * RESOLV) y desde origin_fd (CONNECTING, tras un connect fallido).
  */
 static unsigned origin_connect(fd_selector sel, struct socks5 *s) {
-    struct request_st *d = &s->client.request;
-    int                err;
+    int err;
 
     do {
         err = origin_try_connect(sel, s);
         if (0 == err) {
-            s->orig.conn = (struct connecting){
-                .wb        = d->wb,
-                .client_fd = &s->client_fd,
-                .origin_fd = &s->origin_fd,
-                .status    = &d->status,
-            };
             // mientras se conecta se sigue leyendo al cliente (ver CONNECTING)
             if (SELECTOR_SUCCESS !=
                 selector_set_interest(sel, s->client_fd, connecting_client_interest(s))) {
@@ -922,7 +920,7 @@ static unsigned origin_connect(fd_selector sel, struct socks5 *s) {
     // sin plazo hasta que CLOSING fije el suyo: uno vencido de un intento
     // anterior haría que el sweep cierre antes de mandar el reply
     s->deadline = 0;
-    return request_reply(sel, s->client_fd, d->wb, &d->status, errno_to_rep(err), NULL);
+    return request_reply(sel, s, errno_to_rep(err), NULL);
 }
 
 /**
@@ -1049,8 +1047,7 @@ request_read(struct selector_key *key) {
  */
 static unsigned
 connecting_write(struct selector_key *key) {
-    struct socks5     *s = ATTACHMENT(key);
-    struct connecting *d = &s->orig.conn;
+    struct socks5 *s = ATTACHMENT(key);
 
     int       err = 0;
     socklen_t len = sizeof(err);
@@ -1091,18 +1088,16 @@ connecting_write(struct selector_key *key) {
             // `key' (el fd viejo) ya no vale
             return origin_connect(key->s, s);
         }
-        return request_reply(key->s, *d->client_fd, d->wb, d->status,
-                             errno_to_rep(err), NULL);
+        return request_reply(key->s, s, errno_to_rep(err), NULL);
     }
 
     struct sockaddr_storage  bnd;
     socklen_t                bnd_len = sizeof(bnd);
     const struct sockaddr   *bnd_ptr = (struct sockaddr *) &bnd;
-    if(-1 == getsockname(*d->origin_fd, (struct sockaddr *) &bnd, &bnd_len)) {
+    if(-1 == getsockname(s->origin_fd, (struct sockaddr *) &bnd, &bnd_len)) {
         bnd_ptr = NULL;         // se responde 0.0.0.0:0
     }
-    return request_reply(key->s, *d->client_fd, d->wb, d->status,
-                         SOCKS5_REP_SUCCEEDED, bnd_ptr);
+    return request_reply(key->s, s, SOCKS5_REP_SUCCEEDED, bnd_ptr);
 }
 
 /**
@@ -1371,6 +1366,13 @@ copy_write(struct selector_key *key) {
     const ssize_t n = send(key->fd, ptr, count, MSG_NOSIGNAL);
     if(n >= 0) {
         buffer_read_adv(d->wb, n);
+        // se cuentan los bytes que el peer aceptó, no los que se leyeron:
+        // lo que queda en el buffer al cerrar no viajó
+        if(key->fd == ATTACHMENT(key)->client_fd) {
+            metrics_bytes_origin_to_client((size_t) n);
+        } else {
+            metrics_bytes_client_to_origin((size_t) n);
+        }
         copy_shutdown_if_drained(d);
     } else if(!io_retry(errno)) {
         return copy_fail(key, d);
@@ -1526,6 +1528,7 @@ socks5_new(int client_fd) {
 
     ret->references = 1;
     active_add(ret);
+    metrics_connection_opened();
 finally:
     return ret;
 }
