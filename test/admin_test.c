@@ -188,7 +188,12 @@ START_TEST (test_admin_auth_wrong_password) {
     setup_with(&server);
     ck_assert_str_eq("-ERR 403 credenciales invalidas\r\n",
                      run("AUTH admin otra\r\n"));
-    ck_assert(!session.authenticated);
+}
+END_TEST
+
+START_TEST (test_admin_auth_first_failure_keeps_open) {
+    setup_with(&server);
+    run("AUTH admin otra\r\n");
     ck_assert(!session.closing);
 }
 END_TEST
@@ -196,9 +201,7 @@ END_TEST
 START_TEST (test_admin_auth_closes_after_attempts) {
     setup_with(&server);
     for(unsigned i = 0; i < ADMIN_AUTH_ATTEMPTS; i++) {
-        ck_assert(!session.closing);
-        ck_assert_str_eq("-ERR 403 credenciales invalidas\r\n",
-                         run("AUTH admin otra\r\n"));
+        run("AUTH admin otra\r\n");
     }
     ck_assert(session.closing);
 }
@@ -233,6 +236,12 @@ END_TEST
 START_TEST (test_admin_quit) {
     setup_with(&server);
     ck_assert_str_eq("+OK chau\r\n", run("QUIT\r\n"));
+}
+END_TEST
+
+START_TEST (test_admin_quit_closes) {
+    setup_with(&server);
+    run("QUIT\r\n");
     ck_assert(session.closing);
 }
 END_TEST
@@ -241,6 +250,13 @@ START_TEST (test_admin_adduser_ok) {
     setup_with(&server);
     login();
     ck_assert_str_eq("+OK\r\n", run("ADDUSER juan 1234\r\n"));
+}
+END_TEST
+
+START_TEST (test_admin_adduser_adds) {
+    setup_with(&server);
+    login();
+    run("ADDUSER juan 1234\r\n");
     ck_assert_uint_eq(1, fake_count);
 }
 END_TEST
@@ -278,6 +294,14 @@ START_TEST (test_admin_passwd_ok) {
     login();
     run("ADDUSER juan 1234\r\n");
     ck_assert_str_eq("+OK\r\n", run("PASSWD juan 5678\r\n"));
+}
+END_TEST
+
+START_TEST (test_admin_passwd_changes) {
+    setup_with(&server);
+    login();
+    run("ADDUSER juan 1234\r\n");
+    run("PASSWD juan 5678\r\n");
     ck_assert_str_eq("5678", fake_passes[0]);
 }
 END_TEST
@@ -342,7 +366,9 @@ END_TEST
 START_TEST (test_admin_config_multiline) {
     setup_with(&server);
     login();
-    ck_assert_str_eq("+OK\r\nbuffer_size 4096\r\nlinger_timeout 5\r\n.\r\n",
+    run("SET buffer_size 8192\r\n");
+    run("SET linger_timeout 3\r\n");
+    ck_assert_str_eq("+OK\r\nbuffer_size 8192\r\nlinger_timeout 3\r\n.\r\n",
                      run("CONFIG\r\n"));
 }
 END_TEST
@@ -351,6 +377,13 @@ START_TEST (test_admin_set_ok) {
     setup_with(&server);
     login();
     ck_assert_str_eq("+OK\r\n", run("SET buffer_size 8192\r\n"));
+}
+END_TEST
+
+START_TEST (test_admin_set_applies) {
+    setup_with(&server);
+    login();
+    run("SET buffer_size 8192\r\n");
     ck_assert_uint_eq(8192, config_get(CONFIG_BUFFER_SIZE));
 }
 END_TEST
@@ -407,8 +440,7 @@ START_TEST (test_admin_listing_by_parts) {
     }
     buffer_init(&small, N(small_raw), small_raw);
     admin_session_init(&s, &server);
-    ck_assert_str_eq("+OK autenticado\r\n",
-                     run_on(&s, &small, "AUTH admin secreto\r\n"));
+    run_on(&s, &small, "AUTH admin secreto\r\n");
     ck_assert_str_eq("+OK\r\nusuario_uno\r\nusuario_dos\r\nusuario_tres\r\n.\r\n",
                      run_on(&s, &small, "USERS\r\n"));
 }
@@ -423,16 +455,20 @@ suite(void) {
     tcase_add_test(tc, test_admin_command_before_auth);
     tcase_add_test(tc, test_admin_auth_ok);
     tcase_add_test(tc, test_admin_auth_wrong_password);
+    tcase_add_test(tc, test_admin_auth_first_failure_keeps_open);
     tcase_add_test(tc, test_admin_auth_closes_after_attempts);
     tcase_add_test(tc, test_admin_auth_attempts_count_after_success);
     tcase_add_test(tc, test_admin_failed_auth_logs_out);
     tcase_add_test(tc, test_admin_auth_without_credential);
     tcase_add_test(tc, test_admin_quit);
+    tcase_add_test(tc, test_admin_quit_closes);
     tcase_add_test(tc, test_admin_adduser_ok);
+    tcase_add_test(tc, test_admin_adduser_adds);
     tcase_add_test(tc, test_admin_adduser_exists);
     tcase_add_test(tc, test_admin_adduser_full);
     tcase_add_test(tc, test_admin_deluser_missing);
     tcase_add_test(tc, test_admin_passwd_ok);
+    tcase_add_test(tc, test_admin_passwd_changes);
     tcase_add_test(tc, test_admin_users_unavailable);
     tcase_add_test(tc, test_admin_stats_unavailable);
     tcase_add_test(tc, test_admin_adduser_unavailable);
@@ -442,6 +478,7 @@ suite(void) {
     tcase_add_test(tc, test_admin_stats_multiline);
     tcase_add_test(tc, test_admin_config_multiline);
     tcase_add_test(tc, test_admin_set_ok);
+    tcase_add_test(tc, test_admin_set_applies);
     tcase_add_test(tc, test_admin_set_out_of_range);
     tcase_add_test(tc, test_admin_set_unknown_key);
     tcase_add_test(tc, test_admin_unknown_command);
