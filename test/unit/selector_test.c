@@ -1,5 +1,6 @@
 #include <stdlib.h>
 #include <check.h>
+#include <time.h>
 
 #define INITIAL_SIZE ((size_t) 1024)
 
@@ -235,8 +236,8 @@ START_TEST (test_selector_unregister_clears_pending) {
 
     // lo que habría devuelto poll: ambos listos (con select eran
     // FD_SET sobre slave_r/slave_w)
-    s->pfds[closer].revents       = POLLIN;
-    s->pfds[reuse_victim].revents = POLLIN | POLLOUT;
+    PFD(s, closer)->revents       = POLLIN;
+    PFD(s, reuse_victim)->revents = POLLIN | POLLOUT;
 
     handle_iteration(s);
     ck_assert_uint_eq(0, reuse_new_owner_calls);
@@ -247,8 +248,7 @@ END_TEST
 
 /*
  * Avisos de trabajos bloqueantes (selector_notify_block). El test llama a
- * notify desde el mismo thread: con conf.signal == 0 (no se llamó a
- * selector_init) el pthread_kill solo verifica que el thread exista.
+ * notify desde el mismo thread: el byte queda en el self-pipe.
  */
 static unsigned block_calls = 0;
 static void    *block_data  = NULL;
@@ -271,7 +271,6 @@ START_TEST(test_selector_notify_block) {
     block_data    = NULL;
     fd_selector s = selector_new(INITIAL_SIZE);
     ck_assert_ptr_nonnull(s);
-    s->selector_thread = pthread_self();
 
     const int fd = 10;
     ck_assert_uint_eq(SELECTOR_SUCCESS, selector_register(s, fd, &block_h, OP_NOOP, block_owner));
@@ -294,7 +293,6 @@ START_TEST(test_selector_notify_block_reused_fd) {
     block_calls   = 0;
     fd_selector s = selector_new(INITIAL_SIZE);
     ck_assert_ptr_nonnull(s);
-    s->selector_thread = pthread_self();
 
     const int fd = 10;
     ck_assert_uint_eq(SELECTOR_SUCCESS, selector_register(s, fd, &block_h, OP_NOOP, block_owner));
@@ -316,7 +314,6 @@ START_TEST(test_selector_notify_block_unregistered_fd) {
     block_calls   = 0;
     fd_selector s = selector_new(INITIAL_SIZE);
     ck_assert_ptr_nonnull(s);
-    s->selector_thread = pthread_self();
 
     const int fd = 10;
     ck_assert_uint_eq(SELECTOR_SUCCESS, selector_register(s, fd, &block_h, OP_NOOP, block_owner));
@@ -344,6 +341,10 @@ END_TEST
  *
  * A diferencia de los tests anteriores, este NO asigna selector_thread a
  * mano: con el código viejo muere por la señal.
+ *
+ * Etapa 6: el aviso ya no es por señal sino por self-pipe y el campo
+ * selector_thread no existe más; el check queda como prueba de que un aviso
+ * anterior al primer select se entrega (el byte espera en el pipe).
  */
 START_TEST(test_selector_notify_block_before_first_select) {
     block_calls   = 0;
@@ -386,7 +387,6 @@ START_TEST (test_selector_fd_above_fd_setsize) {
     high_reads   = 0;
     high_fd_seen = -1;
     const struct selector_init conf = {
-        .signal         = SIGALRM,
         .select_timeout = { .tv_sec = 1 },
     };
     ck_assert_int_eq(SELECTOR_SUCCESS, selector_init(&conf));
@@ -466,6 +466,57 @@ START_TEST (test_selector_fd_out_of_range) {
 }
 END_TEST
 
+/*
+ * Self-pipe: un aviso desde otro thread despierta la espera del selector
+ * enseguida, aunque el timeout sea largo (10 s). Con la señal + poll del
+ * paso intermedio, un aviso que caía justo antes de entrar a la espera se
+ * atendía recién al vencer el timeout.
+ */
+struct notifier_args {
+    fd_selector s;
+    int         fd;
+};
+
+static void *
+notifier(void *arg) {
+    struct notifier_args *a = arg;
+    struct timespec ms50 = { .tv_nsec = 50 * 1000 * 1000 };
+    nanosleep(&ms50, NULL); // que el selector ya esté esperando
+    selector_notify_block(a->s, a->fd, block_owner);
+    return NULL;
+}
+
+START_TEST(test_selector_notify_block_wakes_select) {
+    block_calls   = 0;
+    block_data    = NULL;
+    const struct selector_init conf = {
+        .select_timeout = { .tv_sec = 10 },
+    };
+    ck_assert_int_eq(SELECTOR_SUCCESS, selector_init(&conf));
+    fd_selector s = selector_new(INITIAL_SIZE);
+    ck_assert_ptr_nonnull(s);
+
+    const int fd = 10;
+    ck_assert_uint_eq(SELECTOR_SUCCESS, selector_register(s, fd, &block_h, OP_NOOP, block_owner));
+    struct notifier_args args = { .s = s, .fd = fd };
+    pthread_t t;
+    ck_assert_int_eq(0, pthread_create(&t, NULL, notifier, &args));
+
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    ck_assert_uint_eq(SELECTOR_SUCCESS, selector_select(s));
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    ck_assert_int_eq(0, pthread_join(t, NULL));
+
+    ck_assert_uint_eq(1, block_calls);
+    ck_assert_ptr_eq(block_owner, block_data);
+    ck_assert_int_lt(t1.tv_sec - t0.tv_sec, 5); // no esperó el timeout
+
+    ck_assert_uint_eq(SELECTOR_SUCCESS, selector_unregister_fd(s, fd));
+    selector_destroy(s);
+}
+END_TEST
+
 /**
  * regresión: selector_fd_set_nio leía los flags con F_GETFD (flags del
  * descriptor, p. ej. FD_CLOEXEC) en vez de F_GETFL (flags de estado), y al
@@ -504,6 +555,7 @@ suite(void) {
     tcase_add_test(tc, test_selector_notify_block_reused_fd);
     tcase_add_test(tc, test_selector_notify_block_unregistered_fd);
     tcase_add_test(tc, test_selector_notify_block_before_first_select);
+    tcase_add_test(tc, test_selector_notify_block_wakes_select);
     tcase_add_test(tc, test_selector_fd_above_fd_setsize);
     tcase_add_test(tc, test_selector_register_fd_equal_to_capacity);
     tcase_add_test(tc, test_selector_fd_out_of_range);

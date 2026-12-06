@@ -27,8 +27,9 @@
  * la iteración normal. Los handlers no se tienen que preocupar por la
  * concurrencia.
  *
- * Dicha señalización se realiza mediante señales, y es por eso que al
- * iniciar la librería `selector_init' se debe configurar una señal a utilizar.
+ * Dicha señalización se realiza mediante un self-pipe propio de cada selector
+ * (el thread escribe un byte y la espera del selector vuelve). El esqueleto
+ * usaba una señal configurada en `selector_init' y pselect(2).
  *
  * Todos métodos retornan su estado (éxito / error) de forma uniforme.
  * Puede utilizar `selector_error' para obtener una representación human
@@ -64,11 +65,12 @@ typedef enum {
 const char *
 selector_error(const selector_status status);
 
-/** opciones de inicialización del selector */
+/**
+ * opciones de inicialización del selector. (El esqueleto tenía además
+ * `signal', la señal de los avisos entre threads: el aviso ahora es por
+ * self-pipe y el campo sobra.)
+ */
 struct selector_init {
-    /** señal a utilizar para notificaciones internas */
-    const int signal;
-
     /** tiempo máximo de bloqueo durante `selector_iteratate' */
     struct timespec select_timeout;
 };

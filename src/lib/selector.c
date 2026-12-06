@@ -15,7 +15,6 @@
 #include <sys/socket.h>
 #include <sys/resource.h> // getrlimit
 #include <poll.h>
-#include <signal.h>
 #include <limits.h>       // INT_MAX
 #include "selector.h"
 
@@ -50,56 +49,23 @@ selector_error(const selector_status status) {
 }
 
 
-static void
-wake_handler(const int signal) {
-    // nada que hacer. está solo para interrumpir el select
-    (void) signal;
-}
-
-// señal a usar para las notificaciones de resolución
+// configuración de la librería (timeout de la espera)
 struct selector_init conf;
-static sigset_t emptyset, blockset;
 
 selector_status
 selector_init(const struct selector_init  *c) {
+    // El esqueleto instalaba acá un handler para la señal con la que los
+    // threads avisaban al selector (técnica de "The new pselect() system
+    // call", LWN 2006) y la dejaba bloqueada fuera del pselect. El aviso
+    // ahora es por self-pipe (uno por selector, ver selector_new), así que
+    // no queda nada global que preparar.
     memcpy(&conf, c, sizeof(conf));
-
-    // inicializamos el sistema de comunicación entre threads y el selector
-    // principal. La técnica se encuentra descripta en
-    // "The new pselect() system call" <https://lwn.net/Articles/176911/>
-    //  March 24, 2006
-    selector_status   ret = SELECTOR_SUCCESS;
-    struct sigaction act = {
-        .sa_handler = wake_handler,
-    };
-
-    // 0. calculamos mascara para evitar que se interrumpa antes de llegar al
-    //    select
-    sigemptyset(&blockset);
-    sigaddset  (&blockset, conf.signal);
-    if(-1 == sigprocmask(SIG_BLOCK, &blockset, NULL)) {
-        ret = SELECTOR_IO;
-        goto finally;
-    }
-
-    // 1. Registramos una función que atenderá la señal de interrupción
-    //    del selector.
-    //    Esta interrupción es útil en entornos multi-hilos.
-
-    if (sigaction(conf.signal, &act, 0)) {
-        ret = SELECTOR_IO;
-        goto finally;
-    }
-    sigemptyset(&emptyset);
-
-finally:
-    return ret;
+    return SELECTOR_SUCCESS;
 }
 
 selector_status
 selector_close(void) {
     // Nada para liberar.
-    // TODO(juan): podriamos reestablecer el handler de la señal.
     return SELECTOR_SUCCESS;
 }
 
@@ -125,6 +91,12 @@ struct blocking_job {
     struct blocking_job *next;
 };
 
+/**
+ * la entrada de poll del fd `fd'. La 0 es del self-pipe: así el pipe no
+ * ocupa un item (no choca con un fd registrado ni cuenta para max_fd).
+ */
+#define PFD(s, fd) (&(s)->pfds[(size_t)(fd) + 1])
+
 /** máximo si getrlimit falla (no debería): el viejo techo de select */
 #define FD_FALLBACK_MAX 1024
 
@@ -145,8 +117,9 @@ struct fdselector {
     int max_fd;  // max(.fds[].fd)
 
     /**
-     * lo que se le pasa a poll(2), en paralelo con `fds' (misma capacidad,
-     * mismo índice: pfds[i] es el fd i). Reemplaza a los fd_set de select:
+     * lo que se le pasa a poll(2), en paralelo con `fds': pfds[0] es el
+     * self-pipe (wake[0]) y pfds[i + 1] el fd i (ver PFD); fd_size + 1
+     * entradas. Reemplaza a los fd_set de select:
      * `events' hace de master_r/master_w (POLLIN/POLLOUT según el interés)
      * y `revents' de slave_r/slave_w (poll no toca `fd' ni `events', así
      * que no hace falta copiarlos antes de cada llamada). Una entrada sin
@@ -158,8 +131,14 @@ struct fdselector {
     /** timeout para usar en poll(), en milisegundos */
     int timeout_ms;
 
-    // notificaciónes entre blocking jobs y el selector
-    volatile pthread_t      selector_thread;
+    /**
+     * self-pipe para los avisos de trabajos bloqueantes: el thread que
+     * termina escribe un byte en wake[1] y el poll del selector, que tiene
+     * wake[0] registrado para lectura, vuelve. Reemplaza al pthread_kill de
+     * una señal (ver selector_notify_block). Los dos extremos son no
+     * bloqueantes.
+     */
+    int                     wake[2];
     /** protege el acceso a resolutions jobs */
     pthread_mutex_t         resolution_mutex;
     /**
@@ -235,7 +214,7 @@ items_init(fd_selector s, const size_t last) {
     assert(last <= s->fd_size);
     for(size_t i = last; i < s->fd_size; i++) {
         item_init(s->fds + i);
-        pollfd_init(s->pfds + i);
+        pollfd_init(PFD(s, i));
     }
 }
 
@@ -265,7 +244,7 @@ items_max_fd(fd_selector s) {
 static void
 items_update_pollfd(fd_selector s, const int fd) {
     const struct item *item = s->fds + fd;
-    struct pollfd     *pfd  = s->pfds + fd;
+    struct pollfd     *pfd  = PFD(s, fd);
     short events = 0;
 
     if(ITEM_USED(item)) {
@@ -301,7 +280,7 @@ ensure_capacity(fd_selector s, const size_t n) {
         const size_t new_size = next_capacity(n);
 
         s->fds  = calloc(new_size, element_size);
-        s->pfds = calloc(new_size, sizeof(*s->pfds));
+        s->pfds = calloc(new_size + 1, sizeof(*s->pfds)); // + self-pipe
         if(NULL == s->fds || NULL == s->pfds) {
             free(s->fds);
             free(s->pfds);
@@ -310,6 +289,7 @@ ensure_capacity(fd_selector s, const size_t n) {
             ret = SELECTOR_ENOMEM;
         } else {
             s->fd_size = new_size;
+            pollfd_init(s->pfds); // la del self-pipe la llena wake_open
             items_init(s, 0);
         }
     } else {
@@ -327,7 +307,7 @@ ensure_capacity(fd_selector s, const size_t n) {
             } else {
                 s->fds = tmp;
                 struct pollfd *ptmp = realloc(s->pfds,
-                                              new_size * sizeof(*s->pfds));
+                                         (new_size + 1) * sizeof(*s->pfds));
                 if(NULL == ptmp) {
                     ret = SELECTOR_ENOMEM;
                 } else {
@@ -342,6 +322,47 @@ ensure_capacity(fd_selector s, const size_t n) {
     }
 
     return ret;
+}
+
+/**
+ * vacía el self-pipe. Varios avisos seguidos pueden dejar varios bytes: se
+ * lee hasta EAGAIN. Los avisos encolados se atienden después, en
+ * handle_block_notifications.
+ */
+static void
+wake_drain(fd_selector s) {
+    char buf[64];
+    ssize_t n;
+    do {
+        n = read(s->wake[0], buf, sizeof(buf));
+    } while(n > 0 || (n == -1 && errno == EINTR));
+}
+
+static void
+wake_close(fd_selector s) {
+    for(unsigned i = 0; i < N(s->wake); i++) {
+        if(s->wake[i] >= 0) {
+            close(s->wake[i]);
+            s->wake[i] = -1;
+        }
+    }
+}
+
+/** crea el self-pipe y lo pone en pfds[0], para lectura */
+static int
+wake_open(fd_selector s) {
+    if(-1 == pipe(s->wake)) {
+        s->wake[0] = s->wake[1] = -1;
+        return -1;
+    }
+    if(-1 == selector_fd_set_nio(s->wake[0])
+       || -1 == selector_fd_set_nio(s->wake[1])) {
+        return -1; // selector_destroy cierra los dos
+    }
+    s->pfds[0].fd      = s->wake[0];
+    s->pfds[0].events  = POLLIN;
+    s->pfds[0].revents = 0;
+    return 0;
 }
 
 /**
@@ -369,10 +390,7 @@ selector_new(const size_t initial_elements) {
         ret->timeout_ms = timespec_to_ms(&conf.select_timeout);
         assert(ret->max_fd == 0);
         ret->resolution_jobs  = 0;
-        // el thread que crea el selector es el que lo corre. Si quedara en
-        // 0 hasta el primer selector_select, un aviso (selector_notify_block)
-        // anterior haría pthread_kill(0, ...): SIGSEGV en glibc >= 2.34.
-        ret->selector_thread  = pthread_self();
+        ret->wake[0] = ret->wake[1] = -1;
         pthread_mutex_init(&ret->resolution_mutex, 0);
         // `initial_elements' es una sugerencia: con select nunca superaba
         // el techo (FD_SETSIZE, igual al 1024 que pide main.c), pero ahora
@@ -384,7 +402,7 @@ selector_new(const size_t initial_elements) {
         if(initial >= max) {
             initial = max - 1;
         }
-        if(0 != ensure_capacity(ret, initial)) {
+        if(0 != ensure_capacity(ret, initial) || 0 != wake_open(ret)) {
             selector_destroy(ret);
             ret = NULL;
         }
@@ -415,6 +433,7 @@ selector_destroy(fd_selector s) {
             s->pfds    = NULL;
             s->fd_size = 0;
         }
+        wake_close(s);
         free(s);
     }
 }
@@ -511,7 +530,7 @@ selector_unregister_fd(fd_selector       s,
     // Ver AGENTS.md §7.
     memset(item, 0x00, sizeof(*item));
     item_init(item);
-    pollfd_init(s->pfds + fd);
+    pollfd_init(PFD(s, fd));
     s->max_fd = items_max_fd(s);
 
 finally:
@@ -575,7 +594,7 @@ handle_iteration(fd_selector s) {
         if(ITEM_USED(item)) {
             key.fd   = item->fd;
             key.data = item->data;
-            if(s->pfds[i].revents & POLL_READY_READ) {
+            if(PFD(s, i)->revents & POLL_READY_READ) {
                 if(OP_READ & item->interest) {
                     if(0 == item->handler->handle_read) {
                         assert(("OP_READ arrived but no handler. bug!" == 0));
@@ -586,7 +605,7 @@ handle_iteration(fd_selector s) {
             }
             // `revents' se relee: el handle_read de arriba pudo desregistrar
             // este fd (y entonces quedó en 0)
-            if(s->pfds[i].revents & POLL_READY_WRITE) {
+            if(PFD(s, i)->revents & POLL_READY_WRITE) {
                 if(OP_WRITE & item->interest) {
                     if(0 == item->handler->handle_write) {
                         assert(("OP_WRITE arrived but no handler. bug!" == 0));
@@ -649,8 +668,15 @@ selector_notify_block(fd_selector  s,
     s->resolution_jobs = job;
     pthread_mutex_unlock(&s->resolution_mutex);
 
-    // notificamos al hilo principal
-    pthread_kill(s->selector_thread, conf.signal);
+    // despertamos al hilo principal: un byte en el self-pipe hace volver
+    // su poll (o el próximo, si todavía no entró: el byte queda en el pipe,
+    // así que no hay ventana en la que el aviso se pierda). EAGAIN = pipe
+    // lleno: ya hay bytes sin leer, o sea un despertar pendiente; alcanza.
+    // El esqueleto usaba pthread_kill(selector_thread, señal) + pselect.
+    ssize_t n;
+    do {
+        n = write(s->wake[1], "", 1);
+    } while(n == -1 && errno == EINTR);
 
 finally:
     return ret;
@@ -660,26 +686,15 @@ selector_status
 selector_select(fd_selector s) {
     selector_status ret = SELECTOR_SUCCESS;
 
-    s->selector_thread = pthread_self();
-
-    // poll(2) no tiene el argumento de máscara de pselect(2): la señal de
-    // aviso (bloqueada desde selector_init) se desbloquea solo mientras
-    // dura la espera. Entre el desbloqueo y la entrada a poll queda la
-    // carrera que pselect evitaba: un aviso que cae ahí no interrumpe la
-    // espera y se atiende al vencer el timeout (como mucho
-    // select_timeout). Es transitorio: el aviso por self-pipe lo reemplaza.
-    sigset_t old;
-    pthread_sigmask(SIG_UNBLOCK, &blockset, &old);
-    int fds = poll(s->pfds, (nfds_t) s->max_fd + 1, s->timeout_ms);
-    const int poll_errno = errno;
-    pthread_sigmask(SIG_SETMASK, &old, NULL);
-    errno = poll_errno;
+    // los avisos de los threads llegan por el self-pipe (wake[0] está
+    // registrado): no hace falta la máscara de señales de pselect.
+    int fds = poll(s->pfds, (nfds_t) s->max_fd + 2, s->timeout_ms);
 
     if(-1 == fds) {
         switch(errno) {
             case EAGAIN:
             case EINTR:
-                // si una señal nos interrumpio. ok!
+                // si una señal (SIGTERM) nos interrumpio. ok!
                 break;
             default:
                 ret = SELECTOR_IO;
@@ -691,7 +706,7 @@ selector_select(fd_selector s) {
         // llamada con EBADF; poll lo marca con POLLNVAL en su entrada. Se
         // conserva el comportamiento: avisar cuál es y terminar con error.
         for(int i = 0 ; i <= s->max_fd; i++) {
-            if(s->pfds[i].revents & POLLNVAL) {
+            if(PFD(s, i)->revents & POLLNVAL) {
                 fprintf(stderr, "Bad descriptor detected: %d\n", i);
                 ret = SELECTOR_IO;
             }
@@ -699,6 +714,9 @@ selector_select(fd_selector s) {
         if(ret != SELECTOR_SUCCESS) {
             errno = EBADF;
             goto finally;
+        }
+        if(s->pfds[0].revents & POLLIN) {
+            wake_drain(s);
         }
         handle_iteration(s);
     }

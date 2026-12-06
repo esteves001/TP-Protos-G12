@@ -54,6 +54,14 @@ Formato: archivo, qué se cambió, por qué, commit.
   `set_interest` / el aviso de bloqueo indexaban sin mirar la capacidad
   (`FD_OUT_OF_RANGE`). `selector_new(n)` recorta `n` al máximo en vez de
   fallar. Detalle y alternativas en `docs/etapa6.md`.
+- Aviso de trabajos bloqueantes por self-pipe en vez de señal (Etapa 6,
+  paso 2). `selector_notify_block` escribe un byte en un pipe del selector
+  (antes `pthread_kill(selector_thread, conf.signal)`); el extremo de
+  lectura va en `pfds[0]` y `selector_select` lo vacía antes de despachar.
+  `selector_init` ya no toca señales y `selector.h` pierde el campo
+  `signal` de `struct selector_init` (y `struct fdselector` el
+  `selector_thread`). Elimina la carrera señal/espera que dejaba `poll` y
+  el falso positivo `pselect6(sig)` de valgrind (AGENTS.md §7).
 
 ## stm.h
 

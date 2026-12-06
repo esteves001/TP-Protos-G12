@@ -59,6 +59,47 @@ sin interés no estaba en ningún `fd_set`.
 lo informa aparte, así que `POLLERR | POLLHUP` se suman tanto a la lectura como a la escritura (el handler
 se entera del error al hacer `recv`/`send`/`getsockopt`, igual que antes).
 
+### 1.2 Aviso de DNS por self-pipe en vez de señal
+
+**Qué:** cuando el thread de `getaddrinfo` termina, `selector_notify_block` encola el aviso (como antes) y
+escribe un byte en un pipe propio del selector (`wake[1]`). El otro extremo (`wake[0]`) está siempre en la
+lista de `poll` para lectura, así que la espera vuelve enseguida; el selector vacía el pipe y despacha los
+avisos encolados. El esqueleto hacía `pthread_kill(selector_thread, SIGALRM)` y dependía de que `pselect`
+desbloqueara la señal de forma atómica durante la espera.
+
+**Alternativas (las de AGENTS.md §7):**
+
+- (a) self-pipe, elegida.
+- (b) Dejar la señal y tratar en `main.c` el error del `pselect` interrumpido como apagado limpio. Tapa el
+  síntoma del falso positivo de valgrind (§7) solo en el apagado: el SIGALRM del aviso de DNS lo dispara
+  igual en medio de la ejecución.
+- (c) Una supresión de valgrind. Esconde el aviso sin cambiar el comportamiento: el `EFAULT` que provoca
+  valgrind al reemplazar el argumento seguiría tirando abajo el servidor bajo valgrind.
+- `eventfd` en vez de pipe: un solo fd y un contador en vez de bytes, pero es solo Linux. El pipe es POSIX
+  y el costo de un fd más es nulo.
+
+**Por qué:** con `poll` (paso 1) ya no hay forma atómica de "desbloquear la señal solo durante la espera"
+(`ppoll` existe, pero es una extensión de Linux, no POSIX). Sin eso queda una carrera: un aviso que llega
+entre el desbloqueo y la entrada a `poll` no la interrumpe y espera al timeout. Con el self-pipe no hay
+carrera: si el byte llega antes de que el selector entre a `poll`, queda en el pipe y `poll` vuelve en el
+acto. Además desaparece la causa del falso positivo `pselect6(sig)` de valgrind (§7), que hacía fallar al
+azar `etapa2.sh ... valgrind`, y el selector deja de tocar señales del proceso (el esqueleto bloqueaba
+`SIGALRM` en todo el programa y le instalaba un handler).
+
+**Qué se pierde:** dos fds por selector (uno solo hay en el servidor). La respuesta de defensa "¿por qué
+`pselect`?" cambia: ya no se usa; se usa `poll` + self-pipe, la técnica clásica de D. J. Bernstein para
+despertar un loop de eventos desde otro thread o desde un handler.
+
+**Detalle:** el pipe no ocupa un item del selector (no es un fd registrado): va en la posición 0 del
+arreglo de `poll` y los fds registrados en la posición `fd + 1` (macro `PFD`). Primero se lo registró
+como un item más, con su `handle_read`, pero chocaba con los tests que registran fds ficticios (5, 10):
+el pipe real podía tener justo ese número. Y cambiaba `max_fd`, que un test de la cátedra verifica.
+
+**SIGTERM:** sigue interrumpiendo `poll` (`EINTR`, `main.c` instala el handler sin `SA_RESTART`) y el
+loop sale. Si llega justo entre el chequeo de `done` y la entrada a `poll`, el servidor sale cuando vence
+la espera (como mucho `select_timeout`, 1 s). Se acepta: el apagado no es urgente y evitarlo pediría
+escribir en el self-pipe desde el handler de la señal, pero el pipe es interno del selector.
+
 ## 2. Cambios hechos
 
 ### Paso 1: `poll` en vez de `select`
@@ -117,6 +158,33 @@ Cómo se probó:
   contenedor x86_64: todo ok.
 - `smoke.sh ... valgrind` con `ulimit -n 1024` (límite duro incluido): ok, 0 errores.
 
+### Paso 2: aviso por self-pipe
+
+Archivos: `src/lib/selector.c`, `include/lib/selector.h` (sale el campo `signal` de `struct
+selector_init` y se actualiza el comentario de la librería), `src/server/main.c` (ya no pasa
+`.signal = SIGALRM`), `test/unit/selector_test.c`, `test/unit/resolv_test.c`.
+
+- `selector_init` solo copia la configuración (antes: `sigprocmask` + `sigaction` de la señal).
+- `selector_new` crea el pipe (`wake_open`, los dos extremos no bloqueantes) y lo pone en `pfds[0]`.
+  `selector_destroy` lo cierra (`wake_close`).
+- `selector_notify_block`: `pthread_kill` → `write(wake[1], "", 1)`. Si el pipe está lleno (`EAGAIN`) ya
+  hay un despertar pendiente y alcanza.
+- `selector_select`: `poll(pfds, max_fd + 2, ...)` sin tocar la máscara de señales; si `pfds[0]` está
+  listo, `wake_drain` lee hasta `EAGAIN` antes de despachar.
+- Sale el campo `selector_thread` (era para el `pthread_kill`; su arreglo de la Etapa 4, asignarlo en
+  `selector_new`, queda sin objeto). El check de esa regresión sigue: ahora prueba que un aviso anterior
+  al primer `select` se entrega.
+
+Cómo se probó:
+
+- `selector_test` 14 → 15: `test_selector_notify_block_wakes_select` lanza un thread que avisa a los
+  50 ms mientras el selector espera con timeout de 10 s: `selector_select` vuelve enseguida (< 5 s) y
+  despacha el aviso a su dueño.
+- `resolv_test` (6, con el selector real) al 100 %, también con `CK_FORK=no` y bajo valgrind.
+- `make test`, `smoke.sh` y `etapa1.sh` a `etapa5.sh` en x86_64 y aarch64: todo ok, SIGTERM con 0.
+- `etapa2.sh bin/socks5d 2080 valgrind` 10 veces seguidas en la VM aarch64 (el script que más fallaba
+  por el falso positivo, porque levanta y mata 3 proxies): ver el resultado abajo, en 3.4.
+
 ## 3. Complicaciones encontradas
 
 ### 3.1 El check con fd 1500 falla bajo valgrind
@@ -167,3 +235,13 @@ mataba el servidor sin liberar nada. Rosetta lo hace visible con el primero (no 
 
 Solución: `main.c` instala el handler de SIGTERM y SIGINT con `sigaction` (sin `SA_RESETHAND` ni
 `SA_RESTART`). Después: `smoke.sh` 3 de 3 con exit 0 en x86_64.
+
+### 3.4 El falso positivo `pselect6(sig)` de valgrind desapareció
+
+Antes del paso 2, `etapa2.sh ... valgrind` fallaba seguido con `Syscall param pselect6(sig) points to
+unaddressable byte(s)`, `serving: Bad address` y exit 2 (AGENTS.md §7: valgrind reemplaza el argumento de
+la máscara y el kernel devuelve `EFAULT` cuando una señal llega durante el `pselect`). Con `poll` y el
+self-pipe no hay `pselect` ni señal de aviso. Verificación (VM aarch64, valgrind 3.26.0, puerto 2080):
+10 corridas seguidas de `test/e2e/etapa2.sh bin/socks5d 2080 valgrind`, las 10 con
+`== etapa2: todo ok`, 0 `FAIL`, `ERROR SUMMARY: 0 errors` y `All heap blocks were freed -- no leaks are
+possible`.

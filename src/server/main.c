@@ -140,7 +140,6 @@ main(const int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
     const struct selector_init conf = {
-        .signal = SIGALRM,
         // 1 s (el esqueleto usaba 10): aunque no haya actividad, el loop
         // vuelve a tiempo para que socksv5_sweep cierre las conexiones con
         // plazo vencido.
