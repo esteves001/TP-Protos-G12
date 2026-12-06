@@ -58,6 +58,7 @@ usage(const char* progname, const int status)
             "Usage: %s [OPTION]...\n"
             "\n"
             "   -h               Imprime la ayuda y termina.\n"
+            "   -a <name>:<pass> Credencial del servicio de management.\n"
             "   -l <SOCKS addr>  Dirección donde servirá el proxy SOCKS.\n"
             "   -L <conf  addr>  Dirección donde servirá el servicio de management.\n"
             "   -p <SOCKS port>  Puerto entrante conexiones SOCKS.\n"
@@ -93,12 +94,15 @@ parse_args(const int argc, char** argv, struct socks5args* args)
             {0, 0, 0, 0}
         };
 
-        c = getopt_long(argc, argv, "hl:L:Np:P:u:v", long_options, &option_index);
+        c = getopt_long(argc, argv, "a:hl:L:Np:P:u:v", long_options, &option_index);
         if (c == -1)
             break;
 
         switch (c)
         {
+        case 'a':
+            user(optarg, &args->admin);
+            break;
         case 'h':
             usage(argv[0], 0);
             break;
