@@ -183,7 +183,7 @@ Cómo clasificar una falla:
 
 Al terminar, reportar: arquitectura (`uname -m`), versiones (`gcc --version | head -1`, `valgrind --version`),
 `ulimit -n`, y por cada uno de los 12 pasos: ok / falla con la evidencia. Si todo pasó, actualizar en §9 la
-línea "Verificado ... Falta aarch64" de la etapa correspondiente con la fecha y las versiones.
+línea "Verificado ..." de la etapa correspondiente con la arquitectura, la fecha y las versiones.
 
 ## 5. Arquitectura (lo que hay que tener en la cabeza para tocar cualquier cosa)
 
@@ -390,8 +390,9 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
 - Siguen pendientes: `-N` en `args.c`, la escucha IPv6, el aviso de DNS a la conexión equivocada y `EMFILE` en `accept`
   (también en `admin_passive_accept`, mismo arreglo).
 - La VM de referencia es aarch64, pero la cátedra probablemente corrija en **x86_64**. Antes de la entrega hay
-  que correr `make test`, `test/smoke.sh` y `test/etapa1.sh` en las dos arquitecturas. La Etapa 1 se verificó
-  en x86_64 (Ubuntu 22.04, gcc 11.4.0, valgrind 3.18.1); falta hacerlo en la VM aarch64.
+  que correr toda la secuencia de §4 en las dos arquitecturas. Al cierre de la Etapa 3 (2026-12-05) la
+  secuencia completa (`make test`, `smoke.sh`, `etapa1.sh`, `etapa3.sh`, `etapa5.sh`, normal, valgrind y
+  ASan/UBSan) pasó en x86_64 (contenedor Ubuntu 25.04) y en la VM aarch64. Repetirlo al cerrar cada etapa.
 
 ## 8. Lo que un agente NO debe hacer
 
@@ -422,7 +423,7 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
     rechaza `make clean all` y `make debug` sobre objetos normales, sin make recursivo.
   - Verificado: 8 suites de libcheck (42 checks), `test/smoke.sh` y `test/etapa1.sh` normal, bajo valgrind
     (0 errores, sin leaks) y con ASan/UBSan, en x86_64 (Ubuntu 22.04, gcc 11.4.0, valgrind 3.18.1). Última
-    corrida: 2026-12-05. Falta correrlo en la VM aarch64 de referencia.
+    corrida: 2026-12-05. En la VM aarch64 pasó junto con la Etapa 3 (2026-12-05).
   - 2026-12-05: se borró de `etapa1.sh` el caso "origin cierra con RST mientras el cliente sigue mandando"
     (escenario raro, mezclaba dos chequeos y bajo valgrind fallaba 1 de cada 3 veces). Queda sabido, sin
     test: si falla el `send` al origin, `copy_fail` no lee lo que quedaba en la cola de recepción del kernel
@@ -437,16 +438,16 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
 - [ ] Etapa 2: IPv6, FQDN con thread, iteración de addrinfo, errno → REP, escucha IPv6. **Antes de RESOLV**:
   resolver el aviso de DNS a la conexión equivocada (ver §7): guardar `data` en el job y compararlo con
   `item->data`, o descartar los jobs del fd al desregistrar.
-- [x] Etapa 3 (2026-12-05, rama `etapa-3-auth` desde `main` con las Etapas 1 y 5, **sin mergear**): users + auth
+- [x] Etapa 3 (cerrada 2026-12-05, rama `etapa-3-auth` → `main`): users + auth
   RFC 1929. Hito `curl --socks5 juan:1234@127.0.0.1:1080 ...` ok; `--socks5-hostname` queda para la etapa 2 (FQDN).
   - `users.{c,h}` (tabla de 64, contrato `admin_ops`), `auth.{c,h}` (parser + marshall, patrón `hello`),
     estados AUTH_READ/AUTH_WRITE en `socks5nio.c`, política del hello (con usuarios se exige `02`), `username`
     en `struct socks5` para el log, `main.c` carga `-u` y cablea `admin_ops`, `args.c` valida `-u`/`-a` (1..255).
   - Tests: `users_test` (34), `auth_test` (22), `test/etapa3.sh` (21 casos). `etapa5.sh` prueba `USERS`,
     `ADDUSER`, `DELUSER`, `PASSWD` con la tabla real. `smoke.sh` y `etapa1.sh` pasan `-P` (pendiente de la 5).
-  - Verificado el 2026-12-05 en x86_64 (contenedor Ubuntu 25.04): `make` y `make debug` sin warnings, 13 suites
-    al 100 % (también `CK_FORK=no`), `smoke.sh`, `etapa1.sh`, `etapa3.sh` y `etapa5.sh` normal, bajo valgrind
-    (0 errores, sin leaks) y con ASan/UBSan. Falta aarch64.
+  - Verificado el 2026-12-05 en x86_64 (contenedor Ubuntu 25.04) y en la VM aarch64 de referencia (secuencia
+    completa de §4): `make` y `make debug` sin warnings, 13 suites al 100 % (también `CK_FORK=no`), `smoke.sh`,
+    `etapa1.sh`, `etapa3.sh` y `etapa5.sh` normal, bajo valgrind (0 errores, sin leaks) y con ASan/UBSan.
   - Decisiones: con usuarios cargados se exige `02` (un cliente que solo ofrece `00` recibe `05 FF`); auth por
     conexión, sin estado entre conexiones; claves en texto plano en RAM (va al informe); `01 01` cierra vía
     CLOSING; mensaje mal formado → ERROR sin reply.
@@ -466,7 +467,8 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   - Tests: `config_test` (18), `admin_parser_test` (23), `admin_test` (34), `test/etapa5.sh` (26 casos).
   - Verificado el 2026-12-05 en x86_64 (Ubuntu 22.04, gcc 11.4.0, valgrind 3.18.1): `make` y `make debug` sin
     warnings, 11 suites de libcheck al 100 % (también con `CK_FORK=no`), `smoke.sh`, `etapa1.sh` y `etapa5.sh`
-    normal, y todo eso bajo valgrind (0 errores, sin leaks) y con ASan/UBSan. Falta aarch64.
+    normal, y todo eso bajo valgrind (0 errores, sin leaks) y con ASan/UBSan. En la VM aarch64 pasó junto con
+    la Etapa 3 (2026-12-05).
   - Pendiente: cablear `metric_at` en `main.c` cuando exista `metrics` (etapa 4); hasta entonces `STATS`
     responde 503. Los comandos de usuarios quedaron cableados en la Etapa 3.
   - `smoke.sh` y `etapa1.sh` levantaban el servidor sin `-P` (admin en 8080 fijo). Resuelto en la Etapa 3.
@@ -484,21 +486,20 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
 
 ### Estado actual (2026-12-05)
 
-- Ramas: `main` tiene las Etapas 1 y 5 completas (merges de `etapa-1-proxy` y `etapa-5-admin`, 2026-12-05).
-  La Etapa 3 está en `etapa-3-auth` (desde `main`, lista para mergear). Las Etapas 2 y 4 las hacen otros
-  integrantes en paralelo.
+- Ramas: `main` tiene las Etapas 1, 5 y 3 completas (merges de `etapa-1-proxy`, `etapa-5-admin` y
+  `etapa-3-auth`, 2026-12-05). Las Etapas 2 y 4 las hacen otros integrantes en paralelo.
 - Regla: el `AGENTS.md` de `main` refleja siempre el estado completo del proyecto, incluido el trabajo que
   todavía está en otras ramas. Cada vez que se actualiza en una rama, llevar el mismo archivo a `main`.
 - Qué funciona: proxy SOCKS5 sin autenticación hacia destinos IPv4 (probado con HTTP, HTTPS y keep-alive;
   sirve para cualquier TCP), conexiones persistentes, backpressure, errores REP 05/07/08, cierre con FIN tras
   un reply de error, plazos por conexión, protocolo de admin en `127.0.0.1:8080` (`-L`, `-P`, `-a`),
-  `CONFIG`/`SET` de `buffer_size` y `linger_timeout` en caliente, cliente `bin/client`.
-- En `etapa-3-auth` además: autenticación usuario/contraseña (RFC 1929) exigida cuando hay `-u`, usuarios en
-  caliente por el admin (`USERS`, `ADDUSER`, `DELUSER`, `PASSWD`), `test/etapa3.sh`.
+  `CONFIG`/`SET` de `buffer_size` y `linger_timeout` en caliente, cliente `bin/client`, autenticación
+  usuario/contraseña (RFC 1929) exigida cuando hay `-u`, usuarios en caliente por el admin (`USERS`, `ADDUSER`,
+  `DELUSER`, `PASSWD`).
 - Qué no: FQDN e IPv6 (REP 08), timeout de connect y de inactividad (solo hay plazo tras un error), log,
   métricas (y por eso `STATS` responde 503), informe.
-- Pendiente antes de la entrega: correr los tests en la VM aarch64 (se decidió mergear las Etapas 1 y 5 sin
-  hacerlo, ver §7).
+- Verificado en las dos arquitecturas (x86_64 y VM aarch64) al cierre de la Etapa 3; repetir al cerrar cada
+  etapa (ver §7).
 - Siguiente: Etapa 2, en una rama `etapa-2` desde `main`. Primero el fix del aviso de DNS (§7),
   después IPv6 en CONNECTING, RESOLV con thread, iteración de `addrinfo`, errno → REP completo, timeout de
   connect con el mecanismo de plazos y `-l` con IPv6 en `main.c`.
