@@ -46,6 +46,12 @@
 #  25. SIGTERM -> exit 0 (proxy de esta sección)
 #  26. stdout tiene solo la línea del registro de acceso (un request REP 05)
 #  27. Listening on, Management on y el aviso de SIGTERM salen por stderr
+#   Escala (poll y self-pipe; proxy con ulimit -n 4096)
+#  28. 600 clientes simultáneos: todos reciben REP 00 y el proxy usa fds > 1024
+#  29. las 600 conexiones copian datos a la vez (ping/pong por cada una)
+#  30. un FQDN (localhost) se atiende en < 0,5 s: el aviso del thread de DNS
+#      despierta al selector sin esperar su timeout de 1 s
+#  31. SIGTERM -> exit 0
 set -u
 
 BIN=${1:-bin/socks5d}
@@ -548,6 +554,108 @@ if grep -q "^Listening on TCP 127.0.0.1:$PORT\$" "$tmp/proxy.err" \
 else
     bad "stderr: '$(cat "$tmp/proxy.err")'"
 fi
+
+# ================================================================ ESCALA
+# poll en vez de select: con ulimit -n 4096, 600 clientes simultáneos usan
+# ~1200 fds, o sea fds > 1024 (FD_SETSIZE). Con select el esqueleto no
+# podía registrarlos.
+timeout 300 python3 -I - "$ORIGIN_PORT" <<'EOF' &
+import socket, sys, threading
+srv = socket.create_server(("127.0.0.1", int(sys.argv[1])), backlog=1024)
+def serve(c):
+    with c:
+        try:
+            while c.recv(16):
+                c.sendall(b"pong")
+        except OSError:
+            pass
+while True:
+    c, _ = srv.accept()
+    threading.Thread(target=serve, args=(c,), daemon=True).start()
+EOF
+origin_pid=$!
+start_proxy 4096
+wait_port "$ORIGIN_PORT" || { bad "el origin no levantó en $ORIGIN_PORT"; exit 1; }
+
+got=$(timeout 120 python3 -I - "$PORT" "$ORIGIN_PORT" "/proc/$proxy_pid/fd" <<'EOF'
+import os, select, socket, struct, sys, time
+port, origin, fddir = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+req = (b"\x05\x01\x00" + b"\x05\x01\x00\x01\x7f\x00\x00\x01" + struct.pack("!H", origin))
+cs = []
+for _ in range(600):
+    c = socket.create_connection(("127.0.0.1", port))
+    c.sendall(req)
+    cs.append(c)
+ok = 0
+deadline = time.time() + 60
+for c in cs:
+    c.settimeout(max(0.1, deadline - time.time()))
+    r = b""
+    try:
+        while len(r) < 12:
+            b = c.recv(12 - len(r))
+            if not b:
+                break
+            r += b
+    except OSError:
+        pass
+    ok += r[:4] == b"\x05\x00\x05\x00"
+# máximo fd abierto del proxy con las 600 conexiones vivas
+top = max(int(f) for f in os.listdir(fddir))
+# todas en COPY a la vez: un ping por cada una, y cada una recibe su pong
+for c in cs:
+    c.sendall(b"ping")
+pong = 0
+for c in cs:
+    try:
+        pong += c.recv(4) == b"pong"
+    except OSError:
+        pass
+print(ok, top, pong)
+EOF
+)
+read -r conn top pong <<< "$got"
+
+# ---------------------------------------------------------------- 28. 600 clientes
+if [ "$conn" = 600 ] && [ "${top:-0}" -gt 1024 ]; then
+    ok "600 clientes simultáneos con ulimit -n 4096: 600 REP 00, fd más alto del proxy $top (> FD_SETSIZE)"
+else
+    bad "600 clientes: REP 00 '$conn', fd más alto '$top' (esperaba 600 y > 1024)"
+fi
+
+# ---------------------------------------------------------------- 29. COPY con fds altos
+[ "$pong" = 600 ] && ok "las 600 conexiones copian datos a la vez (600 ping/pong)" \
+    || bad "COPY con 600 conexiones: '$pong' de 600 pong"
+
+# ---------------------------------------------------------------- 30. aviso de DNS
+# el thread de getaddrinfo avisa por el self-pipe: el FQDN se atiende sin
+# esperar a que venza la espera del selector (1 s)
+t=$(timeout 15 python3 -I - "$PORT" "$ORIGIN_PORT" <<'EOF'
+import socket, struct, sys, time
+port, origin = int(sys.argv[1]), int(sys.argv[2])
+best = 9.9
+for _ in range(5):           # el mejor de 5: no depender de un DNS lento
+    c = socket.create_connection(("127.0.0.1", port))
+    c.sendall(b"\x05\x01\x00")
+    c.recv(2)
+    t0 = time.monotonic()
+    c.sendall(b"\x05\x01\x00\x03\x09localhost" + struct.pack("!H", origin))
+    r = c.recv(4)
+    if r[:2] == b"\x05\x00":
+        best = min(best, time.monotonic() - t0)
+    c.close()
+print("%.4f" % best)
+EOF
+)
+if awk -v t="$t" 'BEGIN { exit !(t < 0.5) }'; then
+    ok "FQDN localhost: REP 00 en $t s (el aviso del thread despierta al selector)"
+else
+    bad "FQDN localhost: REP 00 en '$t' s (esperaba < 0,5 s)"
+fi
+
+# ---------------------------------------------------------------- 31. SIGTERM
+stop_proxy "escala"
+kill "$origin_pid" 2>/dev/null; wait "$origin_pid" 2>/dev/null; origin_pid=
 
 [ $fail -eq 0 ] && echo "== etapa6: todo ok" || echo "== etapa6: HUBO FALLAS"
 exit $fail

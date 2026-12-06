@@ -424,6 +424,29 @@ análisis). El código del servidor no cambió en este paso.
 Cómo se probó: corridas completas (18 combinaciones) en la VM aarch64 y en el contenedor x86_64; las dos
 terminan con `== stress: todo ok`. Los números y su lectura están en `docs/stress-resultados.md`.
 
+### Paso 8: `test/e2e/etapa6.sh`
+
+El script se fue armando en los pasos 3 a 6 (una sección por paso). En este paso se completa con la
+sección que faltaba, la de escala, que prueba de punta a punta lo de los pasos 1 y 2. Quedan 31 casos, uno
+por chequeo, con el mismo formato que los otros scripts (`ok`/`FAIL`, `== etapa6: todo ok`, modo
+`valgrind`, sección `--- stderr del proxy:`). Levanta un proxy por sección (cada una necesita otro límite
+de fds u otra configuración) y verifica que cada uno termine con 0 al SIGTERM.
+
+| Sección | Casos | Paso |
+|---|---|---|
+| EMFILE (`ulimit -n 64`, 80 clientes) | 1–5: CPU ≤ 25 %, proxy vivo, backlog atendido al liberar, admin que esperaba, SIGTERM | 3 |
+| Timeouts (`SET idle_timeout 2`) | 6–13: SET, HELLO, AUTH, REQUEST, handshake de a un byte, COPY sin tráfico, COPY con tráfico, SIGTERM | 4 |
+| Admin | 14–24: sin AUTH, sin AUTH con comandos, autenticada inactiva, autenticada activa, límite de 8 (`-ERR 429`), liberar una, SIGTERM, cuatro `-a` inválidos | 5 |
+| stdout | 25–27: SIGTERM, stdout solo con el registro, mensajes de arranque y apagado en stderr | 6 |
+| Escala (`ulimit -n 4096`) | 28–31: 600 clientes simultáneos con fds > 1024 (el más alto, ~1205), las 600 copian datos a la vez, FQDN atendido en < 0,5 s (el aviso de DNS despierta al selector), SIGTERM | 1 y 2 |
+
+Necesita `/proc` (CPU y fds del proxy) y `python3`. Tarda ~1 min (~2 min bajo valgrind). Bajo valgrind
+los casos 3 y 4 se saltean con `skip` (complicación 3.6): quedan 29 `ok` y 2 `skip`.
+
+Cómo se probó: en la VM aarch64 31 `ok` (normal) y 29 `ok` + 2 `skip` bajo valgrind (0 errores y sin
+leaks en los 5 proxies); en el contenedor x86_64, 31 `ok`. Con ASan/UBSan, en la verificación final (§4 de
+AGENTS.md).
+
 ## 3. Complicaciones encontradas
 
 ### 3.1 El check con fd 1500 falla bajo valgrind
