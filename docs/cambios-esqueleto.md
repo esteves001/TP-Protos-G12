@@ -40,6 +40,21 @@ Formato: archivo, qué se cambió, por qué, commit.
   `test_selector_notify_block_before_first_select` (SIGSEGV con el código
   viejo). Etapa 4.
 
+- `pselect` → `poll` (Etapa 6, paso 1). Con `select` el techo era
+  `FD_SETSIZE` (1024) y un fd ≥ 1024 en un `fd_set` escribía fuera de él;
+  con 500 clientes se usan ~1006 fds. Los `fd_set master_*/slave_*` pasan a
+  un arreglo `struct pollfd pfds[]` paralelo a `fds` (`events` = interés,
+  `revents` = resultado; un fd sin interés lleva `fd = -1` para que
+  `POLLHUP` no lo despierte en cada vuelta). `ITEMS_MAX_SIZE` sale de
+  `RLIMIT_NOFILE` (`items_max_size()`), `INVALID_FD` ya no corta en
+  `FD_SETSIZE`, y `EBADF` se detecta con `POLLNVAL`. `selector.h` no
+  cambia. Al sacar el techo aparecieron dos bugs que tapaba: registrar un
+  fd igual a `fd_size` escribía fuera del arreglo (`>` → `>=`, regresión
+  `test_selector_register_fd_equal_to_capacity`) y `unregister` /
+  `set_interest` / el aviso de bloqueo indexaban sin mirar la capacidad
+  (`FD_OUT_OF_RANGE`). `selector_new(n)` recorta `n` al máximo en vez de
+  fallar. Detalle y alternativas en `docs/etapa6.md`.
+
 ## stm.h
 
 - Eliminado el global suelto `struct selector_key *key;`. Era una variable
@@ -290,6 +305,22 @@ código de la cátedra:
   hasta el cierre). En modo línea cada registro sale entero y en el acto.
 - `metrics_init()` y `.metric_at = metrics_at` en `admin_ops`: `STATS` deja
   de responder 503.
+
+## Etapa 6 (escalabilidad, timeouts y stress)
+
+Detalle, alternativas y complicaciones en `docs/etapa6.md`.
+
+- `selector.c`: `pselect` → `poll` (ver la sección `selector.c` arriba).
+- `test/unit/selector_test.c` (test de la cátedra): los checks que registran
+  el fd máximo fijan antes `RLIMIT_NOFILE` a 4096 (`fix_nofile`), porque el
+  máximo ya no es la constante `FD_SETSIZE`; la regresión de `slave_*` usa
+  `revents`; `selector_new(max + 1)` ya no da `NULL` (recorta). Tres checks
+  nuevos: fd 1500 despachado por `poll`, registro de un fd igual a la
+  capacidad y fds fuera de rango.
+- `main.c`: SIGTERM y SIGINT con `sigaction` en vez de `signal()`. Con
+  `_POSIX_C_SOURCE` (sin `_DEFAULT_SOURCE`) glibc le da a `signal()`
+  semántica System V: el handler sirve una vez y un segundo SIGTERM mataba
+  el proceso (bajo Rosetta, el primero: `smoke.sh` daba exit 143).
 
 ## Warnings corregidos (gcc 14.2, `-std=c11 -pedantic -Wall -Wextra`)
 

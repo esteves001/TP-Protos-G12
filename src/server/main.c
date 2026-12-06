@@ -124,8 +124,18 @@ main(const int argc, char **argv) {
 
     // registrar sigterm es útil para terminar el programa normalmente.
     // esto ayuda mucho en herramientas como valgrind.
-    signal(SIGTERM, sigterm_handler);
-    signal(SIGINT,  sigterm_handler);
+    // Con sigaction y no signal(): compilando con _POSIX_C_SOURCE (sin
+    // _DEFAULT_SOURCE), glibc le da a signal() semántica System V
+    // (SA_RESETHAND): el handler sirve una sola vez y un segundo SIGTERM
+    // (p. ej. durante la espera a los threads de DNS) mataba el proceso.
+    // Bajo Rosetta (x86_64 emulado) moría ya con el primero. Sin
+    // SA_RESTART: la espera del selector vuelve con EINTR.
+    struct sigaction term = {
+        .sa_handler = sigterm_handler,
+    };
+    sigemptyset(&term.sa_mask);
+    sigaction(SIGTERM, &term, NULL);
+    sigaction(SIGINT,  &term, NULL);
     // un peer que cierra mientras escribimos no debe matar el proceso
     signal(SIGPIPE, SIG_IGN);
 

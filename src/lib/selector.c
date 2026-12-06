@@ -13,8 +13,10 @@
 #include <fcntl.h>
 #include <sys/types.h>
 #include <sys/socket.h>
-#include <sys/select.h>
-#include <sys/signal.h>
+#include <sys/resource.h> // getrlimit
+#include <poll.h>
+#include <signal.h>
+#include <limits.h>       // INT_MAX
 #include "selector.h"
 
 #define N(x) (sizeof(x)/sizeof((x)[0]))
@@ -123,6 +125,9 @@ struct blocking_job {
     struct blocking_job *next;
 };
 
+/** máximo si getrlimit falla (no debería): el viejo techo de select */
+#define FD_FALLBACK_MAX 1024
+
 /** marca para usar en item->fd para saber que no está en uso */
 static const int FD_UNUSED = -1;
 
@@ -136,18 +141,22 @@ struct fdselector {
     struct item    *fds;
     size_t          fd_size;  // cantidad de elementos posibles de fds
 
-    /** fd maximo para usar en select() */
+    /** fd maximo para usar en poll() */
     int max_fd;  // max(.fds[].fd)
 
-    /** descriptores prototipicos ser usados en select */
-    fd_set master_r, master_w;
-    /** para ser usado en el select() (recordar que select cambia el valor) */
-    fd_set  slave_r,  slave_w;
+    /**
+     * lo que se le pasa a poll(2), en paralelo con `fds' (misma capacidad,
+     * mismo índice: pfds[i] es el fd i). Reemplaza a los fd_set de select:
+     * `events' hace de master_r/master_w (POLLIN/POLLOUT según el interés)
+     * y `revents' de slave_r/slave_w (poll no toca `fd' ni `events', así
+     * que no hace falta copiarlos antes de cada llamada). Una entrada sin
+     * uso o sin interés lleva fd = -1: poll la ignora (si quedara con
+     * events = 0, POLLHUP/POLLERR la despertarían igual en cada vuelta).
+     */
+    struct pollfd  *pfds;
 
-    /** timeout prototipico para usar en select() */
-    struct timespec master_t;
-    /** tambien select() puede cambiar el valor */
-    struct timespec slave_t;
+    /** timeout para usar en poll(), en milisegundos */
+    int timeout_ms;
 
     // notificaciónes entre blocking jobs y el selector
     volatile pthread_t      selector_thread;
@@ -160,10 +169,27 @@ struct fdselector {
     struct blocking_job    *resolution_jobs;
 };
 
-/** cantidad máxima de file descriptors que la plataforma puede manejar */
-#define ITEMS_MAX_SIZE      FD_SETSIZE
+/**
+ * cantidad máxima de file descriptors que el proceso puede tener abiertos
+ * (RLIMIT_NOFILE, límite blando): ningún fd puede valer eso o más. Con
+ * select(2) el techo era FD_SETSIZE (1024), y un fd >= 1024 en un fd_set
+ * escribía fuera de él. poll(2) no tiene ese techo; el límite se lee cada
+ * vez porque el proceso puede cambiarlo (setrlimit) mientras corre.
+ */
+static size_t
+items_max_size(void) {
+    struct rlimit rl;
+    if(-1 == getrlimit(RLIMIT_NOFILE, &rl)) {
+        return FD_FALLBACK_MAX;
+    }
+    // un fd es un int: RLIM_INFINITY (o un límite enorme) se recorta.
+    if(rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur > (rlim_t) INT_MAX) {
+        return (size_t) INT_MAX;
+    }
+    return (size_t) rl.rlim_cur;
+}
 
-// en esta implementación el máximo está dado por el límite natural de select(2).
+#define ITEMS_MAX_SIZE      items_max_size()
 
 /**
  * determina el tamaño a crecer, generando algo de slack para no tener
@@ -180,8 +206,9 @@ size_t next_capacity(const size_t n) {
     tmp = 1UL << bits;
 
     assert(tmp >= n);
-    if(tmp > ITEMS_MAX_SIZE) {
-        tmp = ITEMS_MAX_SIZE;
+    const size_t max = ITEMS_MAX_SIZE;
+    if(tmp > max) {
+        tmp = max;
     }
 
     return tmp + 1;
@@ -192,8 +219,15 @@ item_init(struct item *item) {
     item->fd = FD_UNUSED;
 }
 
+static inline void
+pollfd_init(struct pollfd *pfd) {
+    pfd->fd      = -1;
+    pfd->events  = 0;
+    pfd->revents = 0;
+}
+
 /**
- * inicializa los nuevos items. `last' es el indice anterior.
+ * inicializa los nuevos items (y sus pollfd). `last' es el indice anterior.
  * asume que ya está blanqueada la memoria.
  */
 static void
@@ -201,6 +235,7 @@ items_init(fd_selector s, const size_t last) {
     assert(last <= s->fd_size);
     for(size_t i = last; i < s->fd_size; i++) {
         item_init(s->fds + i);
+        pollfd_init(s->pfds + i);
     }
 }
 
@@ -221,20 +256,28 @@ items_max_fd(fd_selector s) {
     return max;
 }
 
+/**
+ * refleja el interés del item en su pollfd (lo que antes hacía FD_SET /
+ * FD_CLR sobre master_r y master_w). No toca `revents': si esto pasa
+ * durante handle_iteration, el aviso que ya trajo poll se sigue filtrando
+ * por el interés actual del item al despachar, como con select.
+ */
 static void
-items_update_fdset_for_fd(fd_selector s, const struct item * item) {
-    FD_CLR(item->fd, &s->master_r);
-    FD_CLR(item->fd, &s->master_w);
+items_update_pollfd(fd_selector s, const int fd) {
+    const struct item *item = s->fds + fd;
+    struct pollfd     *pfd  = s->pfds + fd;
+    short events = 0;
 
     if(ITEM_USED(item)) {
         if(item->interest & OP_READ) {
-            FD_SET(item->fd, &(s->master_r));
+            events |= POLLIN;
         }
-
         if(item->interest & OP_WRITE) {
-            FD_SET(item->fd, &(s->master_w));
+            events |= POLLOUT;
         }
     }
+    pfd->events = events;
+    pfd->fd     = events == 0 ? -1 : fd;
 }
 
 /**
@@ -257,8 +300,13 @@ ensure_capacity(fd_selector s, const size_t n) {
         // primera vez.. alocamos
         const size_t new_size = next_capacity(n);
 
-        s->fds = calloc(new_size, element_size);
-        if(NULL == s->fds) {
+        s->fds  = calloc(new_size, element_size);
+        s->pfds = calloc(new_size, sizeof(*s->pfds));
+        if(NULL == s->fds || NULL == s->pfds) {
+            free(s->fds);
+            free(s->pfds);
+            s->fds  = NULL;
+            s->pfds = NULL;
             ret = SELECTOR_ENOMEM;
         } else {
             s->fd_size = new_size;
@@ -270,20 +318,46 @@ ensure_capacity(fd_selector s, const size_t n) {
         if (new_size > SIZE_MAX/element_size) { // ver MEM07-C
             ret = SELECTOR_ENOMEM;
         } else {
+            // los dos arreglos crecen juntos; si el segundo realloc falla,
+            // el primero ya creció pero fd_size sigue siendo el viejo, así
+            // que queda consistente (solo sobra memoria).
             struct item *tmp = realloc(s->fds, new_size * element_size);
             if(NULL == tmp) {
                 ret = SELECTOR_ENOMEM;
             } else {
-                s->fds     = tmp;
-                const size_t old_size = s->fd_size;
-                s->fd_size = new_size;
+                s->fds = tmp;
+                struct pollfd *ptmp = realloc(s->pfds,
+                                              new_size * sizeof(*s->pfds));
+                if(NULL == ptmp) {
+                    ret = SELECTOR_ENOMEM;
+                } else {
+                    s->pfds    = ptmp;
+                    const size_t old_size = s->fd_size;
+                    s->fd_size = new_size;
 
-                items_init(s, old_size);
+                    items_init(s, old_size);
+                }
             }
         }
     }
 
     return ret;
+}
+
+/**
+ * select_timeout en milisegundos para poll(2), redondeado para arriba (un
+ * timeout de 1 ns no debe volverse 0, que no espera nada). Negativo (o
+ * desbordado) => -1, sin timeout.
+ */
+static int
+timespec_to_ms(const struct timespec *t) {
+    if(t->tv_sec < 0 || t->tv_nsec < 0) {
+        return -1;
+    }
+    if(t->tv_sec > (INT_MAX - 1000) / 1000) {
+        return INT_MAX;
+    }
+    return (int) (t->tv_sec * 1000 + (t->tv_nsec + 999999) / 1000000);
 }
 
 fd_selector
@@ -292,8 +366,7 @@ selector_new(const size_t initial_elements) {
     fd_selector ret = malloc(size);
     if(ret != NULL) {
         memset(ret, 0x00, size);
-        ret->master_t.tv_sec  = conf.select_timeout.tv_sec;
-        ret->master_t.tv_nsec = conf.select_timeout.tv_nsec;
+        ret->timeout_ms = timespec_to_ms(&conf.select_timeout);
         assert(ret->max_fd == 0);
         ret->resolution_jobs  = 0;
         // el thread que crea el selector es el que lo corre. Si quedara en
@@ -301,7 +374,17 @@ selector_new(const size_t initial_elements) {
         // anterior haría pthread_kill(0, ...): SIGSEGV en glibc >= 2.34.
         ret->selector_thread  = pthread_self();
         pthread_mutex_init(&ret->resolution_mutex, 0);
-        if(0 != ensure_capacity(ret, initial_elements)) {
+        // `initial_elements' es una sugerencia: con select nunca superaba
+        // el techo (FD_SETSIZE, igual al 1024 que pide main.c), pero ahora
+        // el techo es RLIMIT_NOFILE y puede ser menor (bajo valgrind con
+        // `ulimit -n 1024' el programa ve 1012). Se recorta en vez de
+        // fallar; el arreglo crece después si hace falta.
+        size_t initial = initial_elements;
+        const size_t max = ITEMS_MAX_SIZE;
+        if(initial >= max) {
+            initial = max - 1;
+        }
+        if(0 != ensure_capacity(ret, initial)) {
             selector_destroy(ret);
             ret = NULL;
         }
@@ -327,14 +410,24 @@ selector_destroy(fd_selector s) {
                 free(aux);
             }
             free(s->fds);
+            free(s->pfds);
             s->fds     = NULL;
+            s->pfds    = NULL;
             s->fd_size = 0;
         }
         free(s);
     }
 }
 
-#define INVALID_FD(fd)  ((fd) < 0 || (fd) >= ITEMS_MAX_SIZE)
+/*
+ * Con select, además, fd >= FD_SETSIZE era inválido. Ahora el techo lo pone
+ * ensure_capacity (RLIMIT_NOFILE) al registrar, y las demás funciones
+ * comparan contra la capacidad actual (`FD_OUT_OF_RANGE').
+ */
+#define INVALID_FD(fd)  ((fd) < 0)
+
+/** fd que nunca se registró: está más allá de la capacidad actual */
+#define FD_OUT_OF_RANGE(s, fd) ((size_t)(fd) >= (s)->fd_size)
 
 selector_status
 selector_register(fd_selector        s,
@@ -348,9 +441,16 @@ selector_register(fd_selector        s,
         ret = SELECTOR_IARGS;
         goto finally;
     }
-    // 1. tenemos espacio?
+    // 1. tenemos espacio? (`>=': con `>' un fd igual a fd_size pasaba de
+    //    largo y se escribía un item fuera del arreglo; con select no se
+    //    llegaba porque INVALID_FD cortaba antes, en FD_SETSIZE)
     size_t ufd = (size_t)fd;
-    if(ufd > s->fd_size) {
+    if(ufd >= ITEMS_MAX_SIZE) {
+        // un fd así no puede existir con el RLIMIT_NOFILE actual
+        ret = SELECTOR_MAXFD;
+        goto finally;
+    }
+    if(ufd >= s->fd_size) {
         ret = ensure_capacity(s, ufd);
         if(SELECTOR_SUCCESS != ret) {
             goto finally;
@@ -372,7 +472,7 @@ selector_register(fd_selector        s,
         if(fd > s->max_fd) {
             s->max_fd = fd;
         }
-        items_update_fdset_for_fd(s, item);
+        items_update_pollfd(s, fd);
     }
 
 finally:
@@ -384,7 +484,7 @@ selector_unregister_fd(fd_selector       s,
                        const int         fd) {
     selector_status ret = SELECTOR_SUCCESS;
 
-    if(NULL == s || INVALID_FD(fd)) {
+    if(NULL == s || INVALID_FD(fd) || FD_OUT_OF_RANGE(s, fd)) {
         ret = SELECTOR_IARGS;
         goto finally;
     }
@@ -404,18 +504,14 @@ selector_unregister_fd(fd_selector       s,
         item->handler->handle_close(&key);
     }
 
-    item->interest = OP_NOOP;
-    items_update_fdset_for_fd(s, item);
-
-    // Si esto ocurre durante handle_iteration, los slave_* todavía tienen
-    // el resultado del pselect para este número de fd. Si el fd se reusa
-    // (socket/accept) en la misma iteración, el nuevo dueño recibiría un
-    // aviso de lectura/escritura que no es suyo. Ver AGENTS.md §7.
-    FD_CLR(fd, &s->slave_r);
-    FD_CLR(fd, &s->slave_w);
-
+    // Si esto ocurre durante handle_iteration, `revents' todavía tiene el
+    // resultado del poll para este número de fd (con select eran los
+    // slave_*). Si el fd se reusa (socket/accept) en la misma iteración, el
+    // nuevo dueño recibiría un aviso de lectura/escritura que no es suyo.
+    // Ver AGENTS.md §7.
     memset(item, 0x00, sizeof(*item));
     item_init(item);
+    pollfd_init(s->pfds + fd);
     s->max_fd = items_max_fd(s);
 
 finally:
@@ -426,7 +522,7 @@ selector_status
 selector_set_interest(fd_selector s, int fd, fd_interest i) {
     selector_status ret = SELECTOR_SUCCESS;
 
-    if(NULL == s || INVALID_FD(fd)) {
+    if(NULL == s || INVALID_FD(fd) || FD_OUT_OF_RANGE(s, fd)) {
         ret = SELECTOR_IARGS;
         goto finally;
     }
@@ -436,7 +532,7 @@ selector_set_interest(fd_selector s, int fd, fd_interest i) {
         goto finally;
     }
     item->interest = i;
-    items_update_fdset_for_fd(s, item);
+    items_update_pollfd(s, fd);
 finally:
     return ret;
 }
@@ -454,8 +550,17 @@ selector_set_interest_key(struct selector_key *key, fd_interest i) {
     return ret;
 }
 
+/*
+ * Qué cuenta como "listo" para cada interés. Con select un socket con error
+ * o cerrado por el otro lado figuraba como legible y escribible; poll lo
+ * dice aparte (POLLERR, POLLHUP), así que se suman a los dos para que el
+ * handler se entere (recv/send/getsockopt le dan el error).
+ */
+#define POLL_READY_READ  (POLLIN  | POLLERR | POLLHUP)
+#define POLL_READY_WRITE (POLLOUT | POLLERR | POLLHUP)
+
 /**
- * se encarga de manejar los resultados del select.
+ * se encarga de manejar los resultados del poll.
  * se encuentra separado para facilitar el testing
  */
 static void
@@ -470,7 +575,7 @@ handle_iteration(fd_selector s) {
         if(ITEM_USED(item)) {
             key.fd   = item->fd;
             key.data = item->data;
-            if(FD_ISSET(item->fd, &s->slave_r)) {
+            if(s->pfds[i].revents & POLL_READY_READ) {
                 if(OP_READ & item->interest) {
                     if(0 == item->handler->handle_read) {
                         assert(("OP_READ arrived but no handler. bug!" == 0));
@@ -479,7 +584,9 @@ handle_iteration(fd_selector s) {
                     }
                 }
             }
-            if(FD_ISSET(i, &s->slave_w)) {
+            // `revents' se relee: el handle_read de arriba pudo desregistrar
+            // este fd (y entonces quedó en 0)
+            if(s->pfds[i].revents & POLL_READY_WRITE) {
                 if(OP_WRITE & item->interest) {
                     if(0 == item->handler->handle_write) {
                         assert(("OP_WRITE arrived but no handler. bug!" == 0));
@@ -501,10 +608,11 @@ handle_block_notifications(fd_selector s) {
     struct blocking_job* j = s->resolution_jobs;
     while (j != NULL) {
 
-        struct item* item = s->fds + j->fd;
         // el fd pudo cerrarse y reusarse mientras corría el trabajo: solo se
         // avisa si sigue registrado con el mismo data que pidió el trabajo.
-        if (ITEM_USED(item) && item->data == j->data) {
+        struct item* item = (j->fd < 0 || FD_OUT_OF_RANGE(s, j->fd))
+                            ? NULL : s->fds + j->fd;
+        if (item != NULL && ITEM_USED(item) && item->data == j->data) {
             key.fd = item->fd;
             key.data = item->data;
             item->handler->handle_block(&key);
@@ -552,31 +660,26 @@ selector_status
 selector_select(fd_selector s) {
     selector_status ret = SELECTOR_SUCCESS;
 
-    memcpy(&s->slave_r, &s->master_r, sizeof(s->slave_r));
-    memcpy(&s->slave_w, &s->master_w, sizeof(s->slave_w));
-    memcpy(&s->slave_t, &s->master_t, sizeof(s->slave_t));
-
     s->selector_thread = pthread_self();
 
-    int fds = pselect(s->max_fd + 1, &s->slave_r, &s->slave_w, 0, &s->slave_t,
-                      &emptyset);
+    // poll(2) no tiene el argumento de máscara de pselect(2): la señal de
+    // aviso (bloqueada desde selector_init) se desbloquea solo mientras
+    // dura la espera. Entre el desbloqueo y la entrada a poll queda la
+    // carrera que pselect evitaba: un aviso que cae ahí no interrumpe la
+    // espera y se atiende al vencer el timeout (como mucho
+    // select_timeout). Es transitorio: el aviso por self-pipe lo reemplaza.
+    sigset_t old;
+    pthread_sigmask(SIG_UNBLOCK, &blockset, &old);
+    int fds = poll(s->pfds, (nfds_t) s->max_fd + 1, s->timeout_ms);
+    const int poll_errno = errno;
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    errno = poll_errno;
+
     if(-1 == fds) {
         switch(errno) {
             case EAGAIN:
             case EINTR:
                 // si una señal nos interrumpio. ok!
-                break;
-            case EBADF:
-                // ayuda a encontrar casos donde se cierran los fd pero no
-                // se desregistraron
-                for(int i = 0 ; i < s->max_fd; i++) {
-                    if(FD_ISSET(i, &s->master_r)|| FD_ISSET(i, &s->master_w)) {
-                        if(-1 == fcntl(i, F_GETFD, 0)) {
-                            fprintf(stderr, "Bad descriptor detected: %d\n", i);
-                        }
-                    }
-                }
-                ret = SELECTOR_IO;
                 break;
             default:
                 ret = SELECTOR_IO;
@@ -584,6 +687,19 @@ selector_select(fd_selector s) {
 
         }
     } else {
+        // con select un fd cerrado sin desregistrar hacía fallar toda la
+        // llamada con EBADF; poll lo marca con POLLNVAL en su entrada. Se
+        // conserva el comportamiento: avisar cuál es y terminar con error.
+        for(int i = 0 ; i <= s->max_fd; i++) {
+            if(s->pfds[i].revents & POLLNVAL) {
+                fprintf(stderr, "Bad descriptor detected: %d\n", i);
+                ret = SELECTOR_IO;
+            }
+        }
+        if(ret != SELECTOR_SUCCESS) {
+            errno = EBADF;
+            goto finally;
+        }
         handle_iteration(s);
     }
     if(ret == SELECTOR_SUCCESS) {
