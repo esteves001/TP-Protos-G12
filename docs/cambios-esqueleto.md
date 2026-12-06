@@ -105,6 +105,49 @@ faltantes..."):
   Se eliminó ese bloque: la salida limpia retorna 0. Detectado por el smoke
   test de la Etapa 0 (`test/smoke.sh`).
 
+## Etapa 5 (protocolo de administración)
+
+### socks5nio.c
+
+- Se eliminaron `SOCKS5_BUFFER_SIZE` y `SOCKS5_LINGER_SECONDS` (excepción
+  temporal hasta tener configuración en runtime). Ahora salen de `config.c`,
+  que el admin puede cambiar en caliente.
+- `struct socks5`: los arrays fijos `raw_buff_a`/`raw_buff_b` se reemplazaron
+  por un miembro flexible `raw_buff[]` al final, más `buffer_size`.
+  `socks5_new` aloca `sizeof(struct socks5) + 2 * buffer_size` en una sola
+  llamada, como antes, y apunta `read_buffer` y `write_buffer` a las dos
+  mitades. Si el `struct socks5` que sale del pool tiene otro tamaño (se
+  cambió `buffer_size` desde que se creó), se libera y se aloca uno nuevo.
+  Las conexiones abiertas conservan su tamaño.
+- `linger_deadline` lee `linger_timeout` de la config cada vez que fija un
+  plazo.
+- Se corrigieron los comentarios que nombraban `SOCKS5_LINGER_SECONDS`.
+
+### main.c
+
+- Abre el socket pasivo de administración con `admin_passive_socket(-L, -P)`
+  (IPv4 o IPv6 literal con `inet_pton`, sin `getaddrinfo`) y lo registra en
+  el mismo selector con `admin_passive_accept`. En `data` va un
+  `struct admin_server` con las operaciones (`admin_ops`) y la credencial de
+  `-a`, en vez de variables globales. Si falla la apertura, el servidor
+  termina igual que si falla el socket SOCKS.
+- Sin `-a` avisa por stderr que todo `AUTH` va a fallar.
+- Cierra el socket de administración al salir, igual que el de SOCKS.
+- `admin_ops` queda con todos los punteros en `NULL` hasta que existan los
+  módulos de usuarios (etapa 3) y métricas (etapa 4): esos comandos responden
+  `-ERR 503`.
+
+### args.c / args.h
+
+- Opción nueva `-a <usuario>:<clave>` (credencial de administración), en el
+  `usage` y en `struct socks5args` (`admin`). Reusa `user()` para separar
+  usuario y clave.
+
+### Makefile
+
+- Sin cambios: ya compilaba `client/*.c` con `netutils.o` y `buffer.o`, y
+  linkea en los tests todos los objetos de `src/` menos `main.o`.
+
 ## Warnings corregidos (gcc 14.2, `-std=c11 -pedantic -Wall -Wextra`)
 
 Con `-D_GNU_SOURCE` fuera de `CFLAGS` (solo `-D_POSIX_C_SOURCE=200809L`)
