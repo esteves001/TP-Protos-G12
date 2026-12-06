@@ -261,12 +261,15 @@ El thread no toca nada más del `struct socks5`.
 
 ### Mapeo errno → REP (request.c)
 
+`errno_to_rep(errno)` para `socket`/`connect`/`SO_ERROR` y `gai_error_to_rep(gai, errno)` para `getaddrinfo`
+(con `EAI_SYSTEM` delega en `errno_to_rep`).
+
 | Situación | REP |
 |---|---|
 | conectó | 00 |
-| error interno | 01 |
-| `ENETUNREACH` | 03 |
-| `EHOSTUNREACH`, FQDN no resuelve | 04 |
+| error interno; `EAI_MEMORY`, `EAI_FAMILY`, `EAI_SOCKTYPE`, `EAI_SERVICE` | 01 |
+| `ENETUNREACH`, `ENETDOWN`, `EAFNOSUPPORT` (host sin IPv6) | 03 |
+| `EHOSTUNREACH`; FQDN no resuelve: `EAI_NONAME`, `EAI_FAIL`, `EAI_AGAIN` (y `EAI_NODATA`/`EAI_ADDRFAMILY` si existen) | 04 |
 | `ECONNREFUSED` | 05 |
 | `ETIMEDOUT` | 06 |
 | CMD ≠ CONNECT | 07 |
@@ -465,6 +468,8 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   - [x] Paso 2: destinos IPv6 directos (ATYP 04) en `request_process`; si `socket()` falla (p. ej. host sin
     IPv6) el REP sale de `errno_to_rep`. `test/e2e/etapa2.sh` (4 casos por ahora: curl a `[::1]`, ATYP 04 a
     mano con BND `::1`, REP 05 a puerto cerrado, SIGTERM), que falla con el código anterior.
+  - [x] Paso 3: `errno_to_rep` suma `ENETDOWN` y `EAFNOSUPPORT` (03); `gai_error_to_rep` nuevo para RESOLV
+    (tabla en §5). `request_test` pasa de 22 a 27 checks.
   - Diseño de RESOLV acordado: el thread recibe un `struct resolv_job` propio (nombre, puerto, resultado,
     error) y no toca el `struct socks5`; la conexión retiene una referencia (`references++`) mientras corre
     el thread; si el plazo vence en RESOLV, el sweep marca la conexión como cancelada (no la cierra) y se

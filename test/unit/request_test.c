@@ -7,6 +7,7 @@
 #include <string.h>
 #include <errno.h>
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <check.h>
 
 #include "request.h"
@@ -571,6 +572,45 @@ START_TEST (test_errno_to_rep) {
 }
 END_TEST
 
+/** la red del destino no se puede usar: 03 */
+START_TEST(test_errno_to_rep_network) {
+    // socket(AF_INET6) en un host sin IPv6
+    ck_assert_uint_eq(SOCKS5_REP_NETWORK_UNREACHABLE, errno_to_rep(EAFNOSUPPORT));
+    // la interfaz de salida está caída
+    ck_assert_uint_eq(SOCKS5_REP_NETWORK_UNREACHABLE, errno_to_rep(ENETDOWN));
+}
+END_TEST
+
+/** el nombre no resolvió: 04 (RFC 1928 §6, host unreachable) */
+START_TEST(test_gai_error_to_rep_host_unreachable) {
+    ck_assert_uint_eq(SOCKS5_REP_HOST_UNREACHABLE, gai_error_to_rep(EAI_NONAME, 0));
+    ck_assert_uint_eq(SOCKS5_REP_HOST_UNREACHABLE, gai_error_to_rep(EAI_FAIL, 0));
+    ck_assert_uint_eq(SOCKS5_REP_HOST_UNREACHABLE, gai_error_to_rep(EAI_AGAIN, 0));
+}
+END_TEST
+
+/** EAI_SYSTEM: el error real está en errno */
+START_TEST(test_gai_error_to_rep_system) {
+    ck_assert_uint_eq(SOCKS5_REP_NETWORK_UNREACHABLE, gai_error_to_rep(EAI_SYSTEM, ENETUNREACH));
+    ck_assert_uint_eq(SOCKS5_REP_GENERAL_FAILURE, gai_error_to_rep(EAI_SYSTEM, ENOMEM));
+}
+END_TEST
+
+/** errores propios del servidor (memoria, hints mal armados): 01 */
+START_TEST(test_gai_error_to_rep_general_failure) {
+    ck_assert_uint_eq(SOCKS5_REP_GENERAL_FAILURE, gai_error_to_rep(EAI_MEMORY, 0));
+    ck_assert_uint_eq(SOCKS5_REP_GENERAL_FAILURE, gai_error_to_rep(EAI_FAMILY, 0));
+    ck_assert_uint_eq(SOCKS5_REP_GENERAL_FAILURE, gai_error_to_rep(EAI_SOCKTYPE, 0));
+    ck_assert_uint_eq(SOCKS5_REP_GENERAL_FAILURE, gai_error_to_rep(EAI_SERVICE, 0));
+}
+END_TEST
+
+/** 0 es éxito, como en errno_to_rep */
+START_TEST(test_gai_error_to_rep_success) {
+    ck_assert_uint_eq(SOCKS5_REP_SUCCEEDED, gai_error_to_rep(0, 0));
+}
+END_TEST
+
 START_TEST (test_request_state_to_rep) {
     ck_assert_uint_eq(SOCKS5_REP_SUCCEEDED,
                       request_state_to_rep(request_done));
@@ -619,6 +659,11 @@ suite(void) {
 
     tc = tcase_create("rep");
     tcase_add_test(tc, test_errno_to_rep);
+    tcase_add_test(tc, test_errno_to_rep_network);
+    tcase_add_test(tc, test_gai_error_to_rep_host_unreachable);
+    tcase_add_test(tc, test_gai_error_to_rep_system);
+    tcase_add_test(tc, test_gai_error_to_rep_general_failure);
+    tcase_add_test(tc, test_gai_error_to_rep_success);
     tcase_add_test(tc, test_request_state_to_rep);
     suite_add_tcase(s, tc);
 
