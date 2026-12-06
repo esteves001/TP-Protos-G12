@@ -513,7 +513,7 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   - Pendientes que pasan a otras etapas: timeout de connect (etapa 2, con el mecanismo de plazos);
     timeouts de inactividad en HELLO/REQUEST/COPY (etapa 6); `SOCKS5_BUFFER_SIZE` y `SOCKS5_LINGER_SECONDS`
     desde la configuración (hecho en la etapa 5).
-- [x] Etapa 2 (cerrada 2026-12-06, rama `etapa-2`, sin mergear): IPv6, FQDN con thread, iteración de
+- [x] Etapa 2 (cerrada 2026-12-06, rama `etapa-2` → `main`): IPv6, FQDN con thread, iteración de
   addrinfo, errno → REP, timeout de connect, escucha IPv6.
   - Verificado el 2026-12-06 con la secuencia completa de §4 (incluidos 4b, 8b y 10b y `etapa1.sh` bajo
     valgrind), 17 pasos ok en las dos arquitecturas: VM aarch64 (Ubuntu 26.04, gcc 15.2.0, valgrind 3.26.0,
@@ -607,9 +607,9 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
 
 ### Estado actual (2026-12-06)
 
-- Ramas: `main` tiene las Etapas 1, 5 y 3 completas (merges de `etapa-1-proxy`, `etapa-5-admin` y
-  `etapa-3-auth`, 2026-12-05). La Etapa 2 está cerrada en la rama `etapa-2` (2026-12-06), sin mergear. La
-  Etapa 4 la hace otro integrante en paralelo.
+- Ramas: `main` tiene las Etapas 1, 5, 3 y 2 completas (merges de `etapa-1-proxy`, `etapa-5-admin` y
+  `etapa-3-auth` el 2026-12-05, y de `etapa-2` el 2026-12-06). La Etapa 4 la hace otro integrante en
+  paralelo.
 - Regla: el `AGENTS.md` de `main` refleja siempre el estado completo del proyecto, incluido el trabajo que
   todavía está en otras ramas. Cada vez que se actualiza en una rama, llevar el mismo archivo a `main`.
 - Qué funciona: proxy SOCKS5 hacia destinos IPv4, IPv6 y FQDN (resolución en un thread, prueba todas las
@@ -623,8 +623,7 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   métricas (y por eso `STATS` responde 503), informe.
 - Verificado en las dos arquitecturas (x86_64 y VM aarch64) al cierre de la Etapa 3; repetir al cerrar cada
   etapa (ver §7).
-- Siguiente: mergear `etapa-2` a `main` (y llevar este archivo a `main`); Etapa 4 (log + métricas) y
-  Etapa 6 (timeouts de inactividad, stress).
+- Siguiente: Etapa 4 (log + métricas) y Etapa 6 (timeouts de inactividad, stress).
 - Decisiones abiertas del grupo: `python3` como dependencia de test (§2.4, lo usan `test/e2e/etapa1.sh` y
   `test/e2e/etapa5.sh`); `select` vs `poll` (§7). Decidido en la Etapa 3: con usuarios cargados se exige `0x02`.
   Decidido: el protocolo de admin es texto por líneas (estilo POP3), ver `docs/protocolo-admin.txt`.
