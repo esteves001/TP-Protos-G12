@@ -177,6 +177,38 @@ conexión olvidada, y para sesiones largas sin tráfico (SSH) lo correcto es el 
 se fijen después: una conexión en el handshake conserva el suyo; en COPY toma el nuevo con el próximo byte.
 La resolución es de un segundo: con `idle_timeout 2` la conexión se cierra entre 2 y 3 s.
 
+### 1.5 Seguridad del admin: timeout, límite de sesiones y validación de `-a`
+
+Salieron del code review de la Etapa 5: una conexión al admin que nunca mandaba `AUTH` ocupaba un fd para
+siempre, y nada limitaba cuántas se podían abrir.
+
+**Timeout:** las sesiones de admin usan la misma clave `idle_timeout` (sin clave nueva: un solo número que
+entender y configurar). Igual que el handshake SOCKS, **antes del `AUTH` el plazo corre desde el accept y
+no se renueva**: mandar comandos sin autenticarse (que responden `-ERR 401`) no estira la sesión. Después
+del `AUTH`, se renueva con cada byte que manda el cliente (no con lo que manda el servidor: un cliente que
+no lee una respuesta larga también está inactivo). Vencido, se cierra sin enviar nada. `admin.c` lleva su
+propia lista de sesiones y su `admin_sweep` (una vez por segundo, como `socksv5_sweep`): las conexiones de
+admin no son `struct socks5` y no están en la lista de `socks5nio.c`.
+
+**Límite de sesiones: 8** (`ADMIN_MAX_CONNECTIONS` en `admin.h`). Una conexión más se acepta, recibe
+`-ERR 429 demasiadas sesiones de administracion` en lugar del saludo y se cierra.
+
+- *Por qué rechazar y no pausar el pasivo* (como con `EMFILE`): el cliente se entera enseguida de por qué
+  no entra (`bin/client` muestra el `-ERR`) en vez de quedarse colgado en el backlog.
+- *Por qué 429*: los códigos del protocolo siguen la semántica de HTTP (400, 401, 403, 404, 409, 413, 422,
+  503, 507) y 429 es "Too Many Requests". 503 ya significa "operación no disponible".
+- *Por qué 8 y constante:* las sesiones son de un administrador o de un script de monitoreo; con 8 sobra.
+  Cada una ocupa un fd y ~1,3 KB. No es un timeout ni un tamaño de buffer, así que no va a la tabla de
+  `config.c` (§6 de AGENTS.md); si hiciera falta cambiarlo en caliente, se agrega una fila.
+- *Qué se pierde:* quien ocupe las 8 sesiones (sin autenticarse) deja afuera al administrador hasta
+  `idle_timeout` segundos (120 por defecto). Mitigación: el admin escucha por defecto solo en `127.0.0.1`.
+
+**Validación de `-a`:** `args.c` ya exigía de 1 a 255 bytes en usuario y clave. Ahora además exige bytes
+0x21–0x7E, que es lo que el protocolo acepta como argumento de `AUTH` (§2 de `protocolo-admin.txt`): con un
+espacio, un acento o un control en la credencial, el servidor arrancaba con un admin imposible de
+autenticar. Ahora sale con 1 y el motivo. Solo para `-a`: los usuarios del proxy (`-u`) siguen el RFC 1929,
+que admite cualquier octeto.
+
 ## 2. Cambios hechos
 
 ### Paso 1: `poll` en vez de `select`
@@ -307,6 +339,28 @@ Cómo se probó:
   de terminar (no se renueva); un túnel sin tráfico se cierra a los ~2 s; un túnel con un byte cada 0,5 s
   recibe sus 8 bytes en 4 s (el plazo se renovó). Ok en aarch64, bajo valgrind (0 errores, sin leaks) y en
   x86_64; `etapa1.sh` a `etapa5.sh` siguen ok.
+
+### Paso 5: seguridad del admin
+
+Archivos:
+
+- `include/admin/admin.h`: `ADMIN_MAX_CONNECTIONS` (8) y `admin_sweep`.
+- `src/admin/admin.c`: `struct admin_conn` suma `fd`, `deadline` y punteros de una lista de sesiones
+  abiertas (`conns`, `conn_count`); `admin_passive_accept` rechaza con `-ERR 429` (un `send` no
+  bloqueante) si ya hay 8 y si no fija el plazo; `admin_read` lo renueva si la sesión está autenticada;
+  `admin_conn_close` saca la sesión de la lista; `admin_sweep` cierra las vencidas.
+- `src/server/main.c`: `admin_sweep(selector)` en cada vuelta.
+- `src/server/args.c` (cátedra, en `docs/cambios-esqueleto.md`): `admin_token` y su chequeo en `-a`.
+- `docs/protocolo-admin.txt`: límite y código 429, cierre por inactividad, `idle_timeout` también para el
+  admin, consideraciones de seguridad.
+
+Cómo se probó: `test/e2e/etapa6.sh`, sección admin (`SET idle_timeout 2`): una sesión sin `AUTH` se
+cierra a los ~2 s; mandando 8 comandos sin `AUTH` (uno por segundo) se cierra igual a los ~4 s (no se
+renueva); autenticada e inactiva se cierra a los ~2 s del último comando; autenticada con un comando por
+segundo sigue abierta 6 s; con 8 sesiones abiertas la 9.ª recibe `-ERR 429` y se cierra; al cerrar una, la
+siguiente recibe `+OK`. Y cuatro casos de `-a` inválido (usuario vacío, espacio en la clave, byte no ASCII,
+256 bytes) que terminan con exit 1. Los unit tests de la sesión (`admin_test`, sin sockets) no cambian: lo
+nuevo está en la capa de conexión.
 
 ## 3. Complicaciones encontradas
 

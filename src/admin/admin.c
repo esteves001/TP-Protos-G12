@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <sys/socket.h>
@@ -305,9 +306,60 @@ struct admin_conn {
     buffer                rb, wb;
     uint8_t               raw_rb[ADMIN_LINE_MAX];
     uint8_t               raw_wb[ADMIN_LINE_MAX];
+    int                   fd;
+    /** segundos de CLOCK_MONOTONIC en los que admin_sweep la cierra */
+    time_t                deadline;
+    /** lista de sesiones abiertas, la recorre admin_sweep */
+    struct admin_conn    *prev, *next;
 };
 
 #define ATTACHMENT(key) ((struct admin_conn *) (key)->data)
+
+/**
+ * sesiones abiertas (desde el accept hasta handle_close). Solo se tocan
+ * desde el thread del selector.
+ */
+static struct admin_conn *conns      = NULL;
+static unsigned           conn_count = 0;
+
+static time_t
+now_seconds(void) {
+    struct timespec ts;
+    if(-1 == clock_gettime(CLOCK_MONOTONIC, &ts)) {
+        return time(NULL);
+    }
+    return ts.tv_sec;
+}
+
+static void
+idle_deadline(struct admin_conn *c) {
+    c->deadline = now_seconds() + (time_t) config_get(CONFIG_IDLE_TIMEOUT);
+}
+
+static void
+conn_add(struct admin_conn *c) {
+    c->prev = NULL;
+    c->next = conns;
+    if(conns != NULL) {
+        conns->prev = c;
+    }
+    conns = c;
+    conn_count++;
+}
+
+static void
+conn_remove(struct admin_conn *c) {
+    if(c->prev != NULL) {
+        c->prev->next = c->next;
+    } else {
+        conns = c->next;
+    }
+    if(c->next != NULL) {
+        c->next->prev = c->prev;
+    }
+    c->prev = c->next = NULL;
+    conn_count--;
+}
 
 static bool
 io_retry(const int e) {
@@ -343,7 +395,14 @@ admin_read(struct selector_key *key) {
     const ssize_t n = recv(key->fd, ptr, count, 0);
     if(n > 0) {
         buffer_write_adv(&c->rb, n);
-        return admin_process(key);
+        const unsigned st = admin_process(key);
+        // autenticada, el plazo de inactividad se renueva con lo que mande
+        // el cliente. Antes del AUTH no: el plazo corre desde el accept y
+        // un cliente que manda basura de a poco no lo estira.
+        if(c->session.authenticated) {
+            idle_deadline(c);
+        }
+        return st;
     }
     if(n == 0) {
         return ADMIN_DONE;
@@ -416,6 +475,7 @@ admin_conn_write(struct selector_key *key) {
 
 static void
 admin_conn_close(struct selector_key *key) {
+    conn_remove(ATTACHMENT(key));
     free(ATTACHMENT(key));
     passive_resume(key->s); // su fd queda libre (ver socksv5_close)
 }
@@ -443,6 +503,13 @@ admin_passive_accept(struct selector_key *key) {
     if(selector_fd_set_nio(fd) == -1) {
         goto fail;
     }
+    if(conn_count >= ADMIN_MAX_CONNECTIONS) {
+        // un solo send no bloqueante: en un socket recién aceptado la
+        // línea entra entera en el buffer. Si no entrara, se cierra igual.
+        static const char busy[] = "-ERR 429 demasiadas sesiones de administracion\r\n";
+        send(fd, busy, sizeof(busy) - 1, MSG_NOSIGNAL);
+        goto fail;
+    }
     c = malloc(sizeof(*c));
     if(c == NULL) {
         goto fail;
@@ -457,15 +524,42 @@ admin_passive_accept(struct selector_key *key) {
     admin_parser_init(&c->parser);
     admin_session_init(&c->session, server);
     admin_session_greet(&c->session, &c->wb);
+    c->fd = fd;
+    idle_deadline(c);
 
     if(SELECTOR_SUCCESS != selector_register(key->s, fd, &admin_handler,
                                              OP_WRITE, c)) {
         goto fail;
     }
+    conn_add(c);
     return;
 fail:
     if(fd != -1) {
         close(fd);
     }
     free(c);
+}
+
+void
+admin_sweep(fd_selector s) {
+    // plazos en segundos: con revisar una vez por segundo alcanza
+    static time_t last = 0;
+    const time_t  now  = now_seconds();
+    if(now == last) {
+        return;
+    }
+    last = now;
+
+    struct admin_conn *c, *next;
+    for(c = conns; c != NULL; c = next) {
+        next = c->next; // admin_finish la saca de la lista y la libera
+        if(now >= c->deadline) {
+            struct selector_key key = {
+                .s    = s,
+                .fd   = c->fd,
+                .data = c,
+            };
+            admin_finish(&key);
+        }
+    }
 }

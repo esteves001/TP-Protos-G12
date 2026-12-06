@@ -48,6 +48,26 @@ user(char* s, struct users* user)
     }
 }
 
+/**
+ * true si `s' es un argumento válido del protocolo de admin: bytes
+ * imprimibles sin espacios, 0x21 a 0x7E (docs/protocolo-admin.txt §2). Una
+ * credencial de -a con otros bytes (un espacio, un acento, un control) no
+ * se podría mandar nunca en un AUTH: el servidor arrancaría con un admin
+ * imposible de autenticar.
+ */
+static bool
+admin_token(const char* s)
+{
+    for (const unsigned char* p = (const unsigned char*)s; *p != 0; p++)
+    {
+        if (*p < 0x21 || *p > 0x7E)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void
 version(void)
 {
@@ -109,7 +129,14 @@ parse_args(const int argc, char** argv, struct socks5args* args)
         switch (c)
         {
         case 'a':
+            // user() ya exige 1 a 255 bytes en cada parte
             user(optarg, &args->admin);
+            if (!admin_token(args->admin.name) || !admin_token(args->admin.pass))
+            {
+                fprintf(stderr, "admin user name and password must be printable ASCII "
+                                "without spaces (0x21-0x7E): %s\n", args->admin.name);
+                exit(1);
+            }
             break;
         case 'h':
             usage(argv[0], 0);

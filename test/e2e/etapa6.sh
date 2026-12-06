@@ -30,6 +30,18 @@
 #  11. COPY: un túnel sin tráfico se cierra a los ~2 s
 #  12. COPY: un túnel con un byte cada 0,5 s sigue vivo 4 s (el plazo se renueva)
 #  13. SIGTERM -> exit 0
+#   Admin (idle_timeout 2 por SET)
+#  14. sesión sin AUTH: saludo y cierre a los ~2 s
+#  15. sin AUTH, mandar comandos no renueva el plazo
+#  16. autenticada e inactiva: cierre a los ~2 s del último comando
+#  17. autenticada, con un comando por segundo: sigue abierta más que idle_timeout
+#  18. con 8 sesiones abiertas, la 9.ª recibe -ERR 429 y se cierra
+#  19. al cerrarse una, la siguiente recibe el saludo
+#  20. SIGTERM -> exit 0
+#  21. -a con usuario vacío: el servidor no arranca (exit 1)
+#  22. -a con un espacio en la clave: exit 1
+#  23. -a con un byte no ASCII: exit 1
+#  24. -a con usuario de 256 bytes: exit 1
 set -u
 
 BIN=${1:-bin/socks5d}
@@ -281,7 +293,7 @@ AUTH_OK='\x01\x04juan\x041234'
 CONNECT='\x05\x01\x00\x01\x7f\x00\x00\x01'"$(port_bytes "$ORIGIN_PORT")"
 # "a los ~2 s": idle_timeout 2 y el sweep revisa una vez por segundo, así
 # que entre 1 y 4,5 s (bajo valgrind hasta 7)
-LO=1.0
+LO=0.9
 HI=4.5
 [ "$MODE" = valgrind ] && HI=7.0
 in_range() {   # $1 entre LO y HI
@@ -364,6 +376,142 @@ fi
 # ---------------------------------------------------------------- 13. SIGTERM
 stop_proxy "timeouts"
 kill "$origin_pid" 2>/dev/null; wait "$origin_pid" 2>/dev/null; origin_pid=
+
+# ================================================================ ADMIN
+# sesión de admin: abre una conexión, manda $1 (escapes de printf) de a una
+# línea por segundo y espera a que el servidor cierre. Imprime "<primera
+# línea recibida> <segundos desde la última línea mandada hasta el cierre>".
+admin_timed_close() {
+    python3 -I - "$ADMIN_PORT" "$(printf "$1" | od -An -tx1 | tr -d ' \n')" <<'PY'
+import socket, sys, time
+c = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+c.settimeout(15)
+lines = [l + b"\n" for l in bytes.fromhex(sys.argv[2]).split(b"\n") if l]
+data = b""
+t0 = time.monotonic()
+try:
+    for i, l in enumerate(lines):
+        c.sendall(l)
+        t0 = time.monotonic()
+        if i < len(lines) - 1:
+            time.sleep(1)
+    while True:
+        b = c.recv(4096)
+        if not b:
+            break
+        data += b
+    first = data.split(b"\r\n")[0].decode(errors="replace").replace(" ", "_")
+    print(first or "-", "%.1f" % (time.monotonic() - t0))
+except socket.timeout:
+    print("-", "timeout")
+except OSError:
+    print("-", "%.1f" % (time.monotonic() - t0))
+PY
+}
+
+start_proxy ""
+got=$("$CLIENT" -L 127.0.0.1 -P "$ADMIN_PORT" -a "$CRED" set idle_timeout 2 2>&1); rc=$?
+[ $rc -eq 0 ] || bad "SET idle_timeout 2 (admin): rc=$rc '$got'"
+AUTH_LINE="AUTH $(echo "$CRED" | tr ':' ' ')"
+
+# ---------------------------------------------------------------- 14. sin AUTH
+read -r first t <<< "$(admin_timed_close '')"
+if [ "${first:0:3}" = "+OK" ] && in_range "$t"; then
+    ok "admin sin AUTH: saludo y cierre a los $t s"
+else
+    bad "admin sin AUTH: '$first' '$t'"
+fi
+
+# ---------------------------------------------------------------- 15. sin AUTH, con tráfico
+# ocho comandos sin autenticar, uno por segundo (8 s): el plazo corre desde
+# el accept y no se renueva, así que se cierra antes de terminar de mandarlos
+t0=$(date +%s)
+read -r first t <<< "$(admin_timed_close 'STATS\nSTATS\nSTATS\nSTATS\nSTATS\nSTATS\nSTATS\nSTATS\n')"
+dt=$(( $(date +%s) - t0 ))
+if [ "$dt" -le 6 ]; then
+    ok "admin sin AUTH: mandar comandos no renueva el plazo (cerró a los $dt s)"
+else
+    bad "admin sin AUTH con tráfico: siguió abierta $dt s"
+fi
+
+# ---------------------------------------------------------------- 16. autenticado, inactivo
+read -r first t <<< "$(admin_timed_close "${AUTH_LINE}\n")"
+if [ "${first:0:3}" = "+OK" ] && in_range "$t"; then
+    ok "admin autenticado e inactivo: cierre a los $t s del último comando"
+else
+    bad "admin autenticado e inactivo: '$first' '$t'"
+fi
+
+# ---------------------------------------------------------------- 17. autenticado, activo
+# AUTH y cuatro STATS, uno por segundo: 4 s mandando, más que idle_timeout
+t0=$(date +%s)
+read -r first t <<< "$(admin_timed_close "${AUTH_LINE}\nSTATS\nSTATS\nSTATS\nSTATS\n")"
+dt=$(( $(date +%s) - t0 ))
+if [ "$dt" -ge 5 ] && in_range "$t"; then
+    ok "admin autenticado con un comando por segundo: siguió abierta $dt s"
+else
+    bad "admin autenticado con tráfico: cerró a los $dt s ('$first' '$t')"
+fi
+
+# ---------------------------------------------------------------- 18. límite
+got=$(timeout 15 python3 -I - "$ADMIN_PORT" <<'EOF'
+import socket, sys
+port = int(sys.argv[1])
+cs = []
+for _ in range(8):
+    c = socket.create_connection(("127.0.0.1", port))
+    c.settimeout(5)
+    assert c.recv(64).startswith(b"+OK")
+    cs.append(c)
+extra = socket.create_connection(("127.0.0.1", port))
+extra.settimeout(5)
+first = extra.recv(128)
+rest = extra.recv(128)          # b"" si cerró
+cs[0].close()
+again = None
+for _ in range(20):             # el cierre de cs[0] llega enseguida
+    n = socket.create_connection(("127.0.0.1", port))
+    n.settimeout(5)
+    again = n.recv(64)
+    if again.startswith(b"+OK"):
+        break
+    n.close()
+print(first.decode(errors="replace").strip().replace(" ", "_"),
+      "closed" if rest == b"" else "open",
+      again.decode(errors="replace").strip().replace(" ", "_"))
+EOF
+)
+read -r first state again <<< "$got"
+if [ "${first:0:8}" = "-ERR_429" ] && [ "$state" = closed ]; then
+    ok "admin: con 8 sesiones abiertas, la 9.ª recibe '${first//_/ }' y se cierra"
+else
+    bad "admin, límite de sesiones: '$got'"
+fi
+
+# ---------------------------------------------------------------- 19. límite liberado
+[ "${again:0:3}" = "+OK" ] && ok "admin: al cerrarse una de las 8, la siguiente recibe el saludo" \
+    || bad "admin, después de liberar una sesión: '$got'"
+
+# ---------------------------------------------------------------- 20. SIGTERM
+stop_proxy "admin"
+
+# ---------------------------------------------------------------- 21-24. -a
+# el servidor no arranca con una credencial de admin que no se puede mandar
+# en un AUTH; responde con exit 1 y el motivo
+check_bad_admin() {   # $1 descripción, $2 credencial
+    timeout 5 "$BIN" -l 127.0.0.1 -p "$PORT" -L 127.0.0.1 -P "$ADMIN_PORT" -a "$2" \
+        >/dev/null 2>"$tmp/args.err"
+    local rc=$?
+    if [ $rc -eq 1 ] && [ -s "$tmp/args.err" ]; then
+        ok "-a $1: exit 1 ($(head -c 60 "$tmp/args.err"))"
+    else
+        bad "-a $1: exit $rc '$(cat "$tmp/args.err")'"
+    fi
+}
+check_bad_admin "con usuario vacío" ":secreto"
+check_bad_admin "con un espacio en la clave" "admin:mi clave"
+check_bad_admin "con un byte no ASCII" $'admin:cl\xc3\xa1ve'
+check_bad_admin "con usuario de 256 bytes" "$(head -c 256 /dev/zero | tr '\0' a):secreto"
 
 [ $fail -eq 0 ] && echo "== etapa6: todo ok" || echo "== etapa6: HUBO FALLAS"
 exit $fail

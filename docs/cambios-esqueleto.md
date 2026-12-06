@@ -333,6 +333,13 @@ Detalle, alternativas y complicaciones en `docs/etapa6.md`.
   `_POSIX_C_SOURCE` (sin `_DEFAULT_SOURCE`) glibc le da a `signal()`
   semántica System V: el handler sirve una vez y un segundo SIGTERM mataba
   el proceso (bajo Rosetta, el primero: `smoke.sh` daba exit 143).
+- `main.c` (pasos 3 y 5): después de `socksv5_sweep`, `admin_sweep`
+  (inactividad de las sesiones de admin) y `passive_retry` (reintento del
+  accept pausado por `EMFILE`/`ENFILE`).
+- `args.c` (paso 5): `-a` exige además bytes 0x21-0x7E en usuario y clave
+  (`admin_token`), lo que el protocolo de admin acepta como argumento de
+  `AUTH`; con otros bytes el servidor arrancaba con un admin imposible de
+  autenticar. Sale con 1 y el motivo.
 
 ## Warnings corregidos (gcc 14.2, `-std=c11 -pedantic -Wall -Wextra`)
 
