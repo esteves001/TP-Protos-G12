@@ -52,10 +52,18 @@ static void owner_init(struct owner *o) {
     block_data  = NULL;
 }
 
+/**
+ * mismo orden que el apagado de main.c: primero el selector, después esperar
+ * a los threads. Sin el resolv_shutdown el proceso del test (hijo de
+ * libcheck) salía apenas llegaba el aviso, con el thread todavía en su
+ * epílogo, y valgrind marcaba su TLS como "possibly lost" de forma
+ * intermitente.
+ */
 static void owner_destroy(struct owner *o) {
     selector_destroy(o->s); // desregistra el pipe
     close(o->fds[0]);
     close(o->fds[1]);
+    ck_assert(resolv_shutdown(WAIT_SECONDS));
 }
 
 /** corre el selector hasta que llegue un aviso (o WAIT_SECONDS) */

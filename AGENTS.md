@@ -631,7 +631,10 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
     para convivir con el sniffer POP3 de la 2.ª entrega; control chars → `?`.
   - Bug del esqueleto encontrado al verificar en la VM: `resolv_test` moría con SIGSEGV a veces porque
     `selector_thread` valía 0 hasta el primer `selector_select` (§7). Corregido en `selector_new`, regresión
-    en `selector_test` (pasa de 10 a 11 checks).
+    en `selector_test` (pasa de 10 a 11 checks). También en la VM: `resolv_test` bajo valgrind daba
+    "possibly lost" a veces porque el test salía sin esperar al thread; ahora `owner_destroy` llama
+    `resolv_shutdown`, como `main.c`. Queda la ventana residual de §5 ("Ventana conocida"): `live--` corre
+    antes de que glibc libere el TLS del thread; cerrarla exige threads joinables (decisión del grupo).
   - Verificado: pendiente de correr la secuencia de §4 en la VM aarch64 (y x86_64).
     Sin tests unitarios para los hooks en `socks5nio.c` (no hay harness de la stm): los cubre `etapa4.sh`.
   - Pendiente (etapa 6): `Listening on` / `Management on` todavía van a stdout.
