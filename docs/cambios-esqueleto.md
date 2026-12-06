@@ -111,6 +111,11 @@ faltantes..."):
 - `signal(SIGPIPE, SIG_IGN)` agregado antes del loop.
 - Socket pasivo toma dirección y puerto de `-l`/`-p` (antes solo el puerto
   posicional y `INADDR_ANY`).
+- Etapa 2: el socket pasivo SOCKS se abre con `passive_socket` (módulo nuevo
+  `passive.c`, que también usa el admin) y acepta IPv6. Sin `-l` se abren
+  dos: `0.0.0.0` y `::` (con `IPV6_V6ONLY`, si no Linux rechaza el segundo
+  bind con `EADDRINUSE`). `args.c`: el default de `socks_addr` pasa de
+  `"0.0.0.0"` a `NULL` ("todas") y la ayuda de `-l` lo dice.
 - Salida normal (SIGTERM/SIGINT): el esqueleto hacía `err_msg = "closing"`
   al salir del loop, con lo que `finally` ejecutaba `perror("closing")`
   ("Interrupted system call") y retornaba 1 aun cuando todo había ido bien.
@@ -138,6 +143,7 @@ faltantes..."):
 ### main.c
 
 - Abre el socket pasivo de administración con `admin_passive_socket(-L, -P)`
+  (desde la Etapa 2, `passive_socket` en `passive.c`)
   (IPv4 o IPv6 literal con `inet_pton`, sin `getaddrinfo`) y lo registra en
   el mismo selector con `admin_passive_accept`. En `data` va un
   `struct admin_server` con las operaciones (`admin_ops`) y la credencial de

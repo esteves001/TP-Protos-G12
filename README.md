@@ -48,7 +48,7 @@ Opciones de `socks5d`:
 
 | Opción | Qué hace | Default |
 |---|---|---|
-| `-l <dirección>` | dirección del proxy SOCKS | `0.0.0.0` |
+| `-l <dirección>` | dirección del proxy SOCKS (IPv4 o IPv6 literal) | `0.0.0.0` y `::` |
 | `-p <puerto>` | puerto del proxy SOCKS | `1080` |
 | `-L <dirección>` | dirección del servicio de administración (IPv4 o IPv6 literal) | `127.0.0.1` |
 | `-P <puerto>` | puerto del servicio de administración | `8080` |

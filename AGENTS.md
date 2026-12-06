@@ -70,6 +70,7 @@ https://claude.ai/artifact/QMrypgpZewyf7eTvTvWphU
 │       ├── args.c        línea de comandos con getopt (cátedra)
 │       ├── config.c      configuración en runtime (tabla de claves con rango)
 │       ├── users.c       tabla de usuarios mutable en runtime (64, contrato admin_ops)
+│       ├── passive.c     sockets pasivos (SOCKS y admin), IPv4/IPv6 literal, IPV6_V6ONLY
 │       ├── metrics.c     contadores                                    [pendiente, etapa 4]
 │       └── log.c         registro de acceso                            [pendiente, etapa 4]
 ├── include/              un .h por módulo, con las mismas carpetas que src/ (lib, socks5, admin,
@@ -328,7 +329,7 @@ Especificación completa en `docs/protocolo-admin.txt`. Texto por líneas (CRLF 
 `+OK`, respuestas `+OK`/`-ERR <código>`, multilínea terminadas en `.` con dot-stuffing, pipelining. Comandos:
 `AUTH`, `QUIT`, `STATS`, `USERS`, `ADDUSER`, `DELUSER`, `PASSWD`, `CONFIG`, `SET`.
 
-- `main.c` abre el socket pasivo con `admin_passive_socket(-L, -P)` (IPv4 o IPv6 literal, `inet_pton`) y lo
+- `main.c` abre el socket pasivo con `passive_socket(-L, -P)` (IPv4 o IPv6 literal, `inet_pton`) y lo
   registra con `admin_passive_accept` y, en `data`, un `struct admin_server` (ops + credencial de `-a`).
 - Por conexión, un `struct admin_conn` (malloc, se libera en `handle_close`) con dos buffers de
   `ADMIN_LINE_MAX` (512) bytes, el parser y una `stm` de dos estados: `ADMIN_WRITE` (vacía `wb`; si quedó una
@@ -411,7 +412,14 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
 - `listen(fd, 20)` en `main.c` era poco para el stress test. **Corregido** en la Etapa 0 (`listen(fd, 128)`).
 - `main.c`: `select_timeout` bajado de 10 s a 1 s y llamada a `socksv5_sweep` después de cada
   `selector_select` (ver "Plazos" en §5). Etapa 1.
-- `main.c` escucha solo en `AF_INET`. Debe soportar `-l` con IPv6. (El socket de admin ya acepta IPv6 literal.)
+- `main.c` escuchaba solo en `AF_INET`. **Corregido** en la Etapa 2: `-l` acepta IPv4 o IPv6 literal y sin `-l`
+  escucha en `0.0.0.0` y `::` (`passive_socket`, con `IPV6_V6ONLY`; sin IPv6 en el host sigue solo con IPv4).
+- valgrind (3.26, aarch64) reporta a veces "Syscall param pselect6(sig) points to unaddressable byte(s)" al
+  terminar con SIGTERM (la señal llega durante el `pselect`). La dirección es de la memoria propia de valgrind
+  ("arena core"): falso positivo de su wrapper de `pselect6`. Pasa también en `main` (3 de 16 ciclos
+  levantar/curl/SIGTERM, 2026-12-06), así que cualquier `etapaN.sh ... valgrind` puede fallar de forma
+  intermitente por esto. **Pendiente** de decidir en el grupo: archivo de supresión para los scripts, o
+  repetir la corrida.
 - `main.c` y `args.c`: socket de admin y opción `-a <usuario>:<clave>` (Etapa 5). Detalle en
   `docs/cambios-esqueleto.md`.
 - `stm.h` tenía un `struct selector_key *key;` global suelto. **Eliminado** en la Etapa 0.
@@ -436,7 +444,7 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
   los estados quedó como `TODO(etapa-1)`. Además `hello_process` no enviaba el `05 FF` antes de cerrar,
   `d->method` quedaba sin inicializar y `main.c` salía con código 1 en la terminación normal. Todo documentado
   en `docs/cambios-esqueleto.md`.
-- Siguen pendientes: `-N` en `args.c`, la escucha IPv6 y `EMFILE` en `accept`
+- Siguen pendientes: `-N` en `args.c` y `EMFILE` en `accept`
   (también en `admin_passive_accept`, mismo arreglo).
 - La VM de referencia es aarch64, pero la cátedra probablemente corrija en **x86_64**. Antes de la entrega hay
   que correr toda la secuencia de §4 en las dos arquitecturas. Al cierre de la Etapa 3 (2026-12-05) la
@@ -517,6 +525,11 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
     un destino que no contesta (`listen(0)` con la cola llena), otro pedido se atiende mientras tanto (~20 ms),
     FQDN cuya primera dirección no contesta conecta por la siguiente. Sin test: el plazo de RESOLV (no hay
     forma confiable de hacer lento a `getaddrinfo` en un test).
+  - [x] Paso 7: escucha IPv6. `passive_socket` (`src/server/passive.c`, antes `admin_passive_socket` en
+    `admin.c`) sirve al SOCKS y al admin; los sockets IPv6 llevan `IPV6_V6ONLY`. `-l` acepta IPv4 o IPv6
+    literal; sin `-l` escucha en `0.0.0.0` y `::` (si el host no tiene IPv6, avisa por stderr y sigue con
+    IPv4). `passive_test` (4 checks) y `etapa2.sh` 19 casos (proxy con `-l ::1`, proxy sin `-l` por IPv4 e
+    IPv6, cada uno termina con 0).
 - [x] Etapa 3 (cerrada 2026-12-05, rama `etapa-3-auth` → `main`): users + auth
   RFC 1929. Hito `curl --socks5 juan:1234@127.0.0.1:1080 ...` ok; `--socks5-hostname` queda para la etapa 2 (FQDN).
   - `users.{c,h}` (tabla de 64, contrato `admin_ops`), `auth.{c,h}` (parser + marshall, patrón `hello`),
@@ -575,7 +588,7 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   `CONFIG`/`SET` de `buffer_size`, `linger_timeout` y `connect_timeout` en caliente, cliente `bin/client`, autenticación
   usuario/contraseña (RFC 1929) exigida cuando hay `-u`, usuarios en caliente por el admin (`USERS`, `ADDUSER`,
   `DELUSER`, `PASSWD`).
-- Qué no: timeouts de inactividad (hay plazo tras un error y para resolver/conectar), escucha IPv6, log,
+- Qué no: timeouts de inactividad (hay plazo tras un error y para resolver/conectar), log,
   métricas (y por eso `STATS` responde 503), informe.
 - Verificado en las dos arquitecturas (x86_64 y VM aarch64) al cierre de la Etapa 3; repetir al cerrar cada
   etapa (ver §7).

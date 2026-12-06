@@ -41,7 +41,12 @@
 #      la siguiente. `localhost' a un puerto que en ::1 no contesta y en
 #      127.0.0.1 tiene el origin; como en el caso 8, solo ejercita la
 #      iteración si `localhost' resuelve primero a ::1.
-#  14. SIGTERM -> el proxy termina con 0 (bajo valgrind: sin errores ni leaks)
+#  14. otro proxy con -l ::1: curl --socks5 [::1]:puerto+1 llega al origin
+#  15. ese proxy termina con 0 (bajo valgrind: sin errores ni leaks)
+#  16. otro proxy sin -l (escucha en 0.0.0.0 y ::): llega por 127.0.0.1
+#  17. el mismo, por [::1]
+#  18. ese proxy termina con 0 (bajo valgrind: sin errores ni leaks)
+#  19. SIGTERM -> el proxy termina con 0 (bajo valgrind: sin errores ni leaks)
 set -u
 
 BIN=${1:-bin/socks5d}
@@ -62,9 +67,10 @@ origin4_pid=
 only4_pid=
 blackhole_pid=
 half_pid=
+extra_pid=
 
 cleanup() {
-    for p in $(jobs -p) $origin_pid $origin4_pid $only4_pid $blackhole_pid $half_pid $proxy_pid; do
+    for p in $(jobs -p) $origin_pid $origin4_pid $only4_pid $blackhole_pid $half_pid $extra_pid $proxy_pid; do
         kill "$p" 2>/dev/null
     done
     wait 2>/dev/null
@@ -123,6 +129,35 @@ for a in sys.argv[2:]:
         keep.append(c)
 time.sleep(3600)
 PY
+}
+
+# start_extra puerto puerto_admin [args...]: otro proxy, bajo valgrind si
+# MODE=valgrind. Deja el pid en extra_pid.
+start_extra() {
+    local p=$1 a=$2
+    shift 2
+    if [ "$MODE" = valgrind ]; then
+        valgrind --leak-check=full --show-leak-kinds=all --error-exitcode=1 \
+            --log-file="$tmp/valgrind-$p.log" \
+            "$BIN" -p "$p" -P "$a" "$@" >"$tmp/proxy-$p.out" 2>"$tmp/proxy-$p.err" &
+    else
+        "$BIN" -p "$p" -P "$a" "$@" >"$tmp/proxy-$p.out" 2>"$tmp/proxy-$p.err" &
+    fi
+    extra_pid=$!
+}
+
+# stop_extra nombre: SIGTERM al proxy extra y chequea que termine con 0
+stop_extra() {
+    local rc
+    kill -TERM "$extra_pid"
+    wait "$extra_pid"; rc=$?
+    extra_pid=
+    if [ $rc -eq 0 ]; then
+        ok "$1 termina con 0${MODE:+ ($MODE sin errores)}"
+    else
+        bad "$1 terminó con $rc"
+        cat "$tmp"/valgrind-*.log "$tmp"/proxy-*.err 2>/dev/null | tail -30
+    fi
 }
 
 # ::1 en DST.ADDR (16 bytes)
@@ -321,7 +356,34 @@ else
     bad "FQDN cuya primera dirección no contesta ($why): '$got' en ${dt} ms"
 fi
 
-# ---------------------------------------------------------------- 14. SIGTERM
+# ---------------------------------------------------------------- 14-15. -l ::1
+P1=$((PORT + 1))
+start_extra "$P1" $((ADMIN_PORT + 1)) -l ::1
+if wait_port ::1 "$P1"; then
+    got=$(curl -sS -m 10 --socks5 "[::1]:$P1" "http://127.0.0.1:$ORIGIN_PORT/index.txt" 2>&1)
+    [ "$got" = "hola-mundo" ] && ok "proxy con -l ::1: curl --socks5 [::1]:$P1" \
+        || bad "proxy con -l ::1: '$got'"
+else
+    bad "el proxy con -l ::1 no levantó en [::1]:$P1"
+fi
+stop_extra "el proxy con -l ::1"
+
+# ---------------------------------------------------------------- 16-18. sin -l
+P2=$((PORT + 2))
+start_extra "$P2" $((ADMIN_PORT + 2))
+if wait_port 127.0.0.1 "$P2" && wait_port ::1 "$P2"; then
+    got=$(curl -sS -m 10 --socks5 "127.0.0.1:$P2" "http://127.0.0.1:$ORIGIN_PORT/index.txt" 2>&1)
+    [ "$got" = "hola-mundo" ] && ok "proxy sin -l: llega por 127.0.0.1:$P2" \
+        || bad "proxy sin -l por IPv4: '$got'"
+    got=$(curl -sS -m 10 --socks5 "[::1]:$P2" "http://127.0.0.1:$ORIGIN_PORT/index.txt" 2>&1)
+    [ "$got" = "hola-mundo" ] && ok "proxy sin -l: llega por [::1]:$P2" \
+        || bad "proxy sin -l por IPv6: '$got'"
+else
+    bad "el proxy sin -l no levantó en 127.0.0.1:$P2 y [::1]:$P2"
+fi
+stop_extra "el proxy sin -l"
+
+# ---------------------------------------------------------------- 19. SIGTERM
 proxy_alive || bad "el proxy murió durante las pruebas"
 kill -TERM "$proxy_pid"
 wait "$proxy_pid"; rc=$?
