@@ -196,3 +196,21 @@ ningún símbolo dejó de compilar: no hace falta `_GNU_SOURCE`.
 | `stm.h:48..82` | `'struct selector_key' declared inside parameter list` (aparece al sacar el global, ver arriba) | `struct selector_key;` forward |
 
 Los tests de la cátedra (`test/*_test.c`) compilan sin warnings sin cambios.
+
+## Reestructura de carpetas
+
+Los archivos de la cátedra se movieron con `git mv` sin cambiar su contenido
+(`git log --follow` sigue su historia). Las rutas de este documento son las
+de antes de la reestructura.
+
+| Antes | Después |
+|---|---|
+| `src/{selector,stm,buffer,parser,parser_utils,netutils}.c` | `src/lib/` |
+| `src/{selector,stm,buffer,parser,parser_utils,netutils}.h` | `include/lib/` |
+| `src/args.c`, `src/main.c`, `src/socks5nio.c` | `src/server/args.c`, `src/server/main.c`, `src/socks5/socks5nio.c` |
+| `src/args.h`, `src/socks5nio.h` | `include/server/args.h`, `include/socks5/socks5nio.h` |
+| `test/*_test.c`, `test/tests.h` | `test/unit/` |
+
+`src/lib/` e `include/lib/` tienen un `.clang-format` con `DisableFormat: true`:
+el formato del código propio no se aplica al esqueleto, para que siga
+comparable con `docs/patches/`.

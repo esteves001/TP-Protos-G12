@@ -48,31 +48,37 @@ https://claude.ai/artifact/QMrypgpZewyf7eTvTvWphU
 ├── AGENTS.md             este archivo
 ├── README.md             cómo compilar, ejecutar, opciones; ubicación de todo
 ├── Makefile
-├── src/                  servidor socks5d
-│   ├── selector.c/h      multiplexor (cátedra)
-│   ├── stm.c/h           motor de máquina de estados (cátedra)
-│   ├── buffer.c/h        buffer con punteros R/W (cátedra)
-│   ├── parser.c/h        motor genérico de parsers byte a byte (cátedra)
-│   ├── parser_utils.c/h  parsers reusables, strcmpi (cátedra)
-│   ├── netutils.c/h      sockaddr_to_human, I/O bloqueante para el cliente (cátedra)
-│   ├── args.c/h          línea de comandos con getopt (cátedra)
-│   ├── main.c            arranque: args, sockets pasivos, loop del selector
-│   ├── socks5.h          constantes del protocolo (VER, métodos, CMD, ATYP, REP)
-│   ├── socks5nio.c/h     struct socks5, fd_handler, tabla de estados, accept
-│   ├── hello.c/h         parser + marshall del hello (RFC 1928 §3)
-│   ├── request.c/h       parser + marshall del request/reply, errno → REP
-│   ├── config.c/h        configuración en runtime (tabla de claves con rango)
-│   ├── admin_parser.c/h  parser incremental de líneas del protocolo de admin
-│   ├── admin.c/h         servidor del protocolo de admin, sesión y contrato `admin_ops`
-│   ├── auth.c/h          parser + marshall user/pass (RFC 1929)
-│   ├── users.c/h         tabla de usuarios mutable en runtime (64, contrato admin_ops)
-│   ├── metrics.c/h       contadores                                    [pendiente, etapa 4]
-│   └── log.c/h           registro de acceso                            [pendiente, etapa 4]
+├── src/                  servidor socks5d: un .c por módulo, agrupados por subsistema
+│   ├── lib/              esqueleto de la cátedra, genérico (no se reformatea: .clang-format propio)
+│   │   ├── selector.c    multiplexor
+│   │   ├── stm.c         motor de máquina de estados
+│   │   ├── buffer.c      buffer con punteros R/W
+│   │   ├── parser.c      motor genérico de parsers byte a byte
+│   │   ├── parser_utils.c parsers reusables, strcmpi
+│   │   └── netutils.c    sockaddr_to_human, I/O bloqueante para el cliente
+│   ├── socks5/           protocolo SOCKSv5
+│   │   ├── socks5nio.c   struct socks5, fd_handler, tabla de estados, accept
+│   │   ├── hello.c       parser + marshall del hello (RFC 1928 §3)
+│   │   ├── auth.c        parser + marshall user/pass (RFC 1929)
+│   │   └── request.c     parser + marshall del request/reply, errno → REP
+│   ├── admin/            protocolo de administración
+│   │   ├── admin.c       servidor del protocolo de admin, sesión y contrato `admin_ops`
+│   │   └── admin_parser.c parser incremental de líneas del protocolo de admin
+│   └── server/           arranque y estado del servidor
+│       ├── main.c        arranque: args, sockets pasivos, loop del selector
+│       ├── args.c        línea de comandos con getopt (cátedra)
+│       ├── config.c      configuración en runtime (tabla de claves con rango)
+│       ├── users.c       tabla de usuarios mutable en runtime (64, contrato admin_ops)
+│       ├── metrics.c     contadores                                    [pendiente, etapa 4]
+│       └── log.c         registro de acceso                            [pendiente, etapa 4]
+├── include/              un .h por módulo, con las mismas carpetas que src/ (lib, socks5, admin,
+│                         server). socks5/socks5.h: constantes del protocolo (VER, métodos, CMD, ATYP, REP)
 ├── client/
 │   └── client.c          cliente del protocolo de admin (bin/client, I/O bloqueante)
-├── test/                 *_test.c (libcheck: admin, admin_parser, auth, buffer, config, hello, netutils,
-│                         parser, parser_utils, request, selector, stm, users), tests.h (helpers cátedra),
-│                         smoke.sh, etapa1.sh, etapa3.sh, etapa5.sh; stress [etapa 6]
+├── test/
+│   ├── unit/             *_test.c (libcheck: admin, admin_parser, auth, buffer, config, hello, netutils,
+│   │                     parser, parser_utils, request, selector, stm, users), tests.h (helpers cátedra)
+│   └── e2e/              smoke.sh, etapa1.sh, etapa3.sh, etapa5.sh; stress [etapa 6]
 ├── docs/
 │   ├── protocolo-admin.txt   especificación del protocolo de admin (estilo RFC, versión 1)
 │   ├── informe.pdf                                                     [pendiente, etapa 7]
@@ -84,6 +90,12 @@ https://claude.ai/artifact/QMrypgpZewyf7eTvTvWphU
 ```
 
 Si se mueve o renombra algo, actualizar este archivo.
+
+- Un módulo nuevo va en `src/<subsistema>/foo.c` + `include/<subsistema>/foo.h`. El `Makefile` toma solo
+  cualquier `.c` en una subcarpeta de `src/` y pone un `-I` por cada carpeta de `include/`, así que los
+  `#include` no llevan la carpeta: `#include "hello.h"`.
+- Un `.c` o `.h` suelto en `src/` (o un test suelto en `test/`) corta el `make` con un error: pasa al mergear
+  una rama creada antes de la reestructura. Se mueve con `git mv` a su carpeta y listo.
 
 ## 4. Comandos
 
@@ -98,10 +110,10 @@ ulimit -n 4096
 ./bin/socks5d -p 1080 -P 8080 -a admin:secreto -u juan:1234
 ./bin/client -P 8080 -a admin:secreto config            # también stats, users, adduser, deluser, passwd, set
 ./bin/client -P 8080 -a admin:secreto set buffer_size 8192
-test/smoke.sh bin/socks5d 1080 [valgrind]   # humo: hello 05 01 00 → 05 00, 05 01 02 → 05 FF, SIGTERM → 0
-test/etapa1.sh bin/socks5d 1080 [valgrind]  # proxy contra origin local: 200 MB + RSS, REP 05/07/08, de a un byte, concurrencia
-test/etapa3.sh bin/socks5d 1080 [valgrind]  # auth RFC 1929 con -u juan:1234: hello exige 02, 01 00/01 01, curl user:pass@, usuarios en caliente
-test/etapa5.sh bin/socks5d 1080 [valgrind]  # admin en :8080 (puerto + 7000): AUTH, códigos, CONFIG/SET, pipelining, cliente
+test/e2e/smoke.sh bin/socks5d 1080 [valgrind]   # humo: hello 05 01 00 → 05 00, 05 01 02 → 05 FF, SIGTERM → 0
+test/e2e/etapa1.sh bin/socks5d 1080 [valgrind]  # proxy contra origin local: 200 MB + RSS, REP 05/07/08, de a un byte, concurrencia
+test/e2e/etapa3.sh bin/socks5d 1080 [valgrind]  # auth RFC 1929 con -u juan:1234: hello exige 02, 01 00/01 01, curl user:pass@, usuarios en caliente
+test/e2e/etapa5.sh bin/socks5d 1080 [valgrind]  # admin en :8080 (puerto + 7000): AUTH, códigos, CONFIG/SET, pipelining, cliente
 
 # probar a mano
 curl --socks5-hostname juan:1234@127.0.0.1:1080 http://example.com   # manda el FQDN al proxy
@@ -114,7 +126,7 @@ valgrind --leak-check=full --show-leak-kinds=all ./bin/socks5d
 
 Entorno de referencia: VM Ubuntu 26.04 LTS, **aarch64**, gcc 15.2.0, GNU Make 4.4.1, valgrind 3.26.0, check 0.15.2.
 Dependencias: `build-essential git valgrind check pkg-config curl netcat-openbsd iperf3 xxd python3`
-(`python3` solo para `test/etapa1.sh`, `test/etapa3.sh` y `test/etapa5.sh`: origin HTTP local y clientes de prueba).
+(`python3` solo para `test/e2e/etapa1.sh`, `test/e2e/etapa3.sh` y `test/e2e/etapa5.sh`: origin HTTP local y clientes de prueba).
 El desarrollo se hace por SSH remoto sobre la VM; macOS no es target (faltan `MSG_NOSIGNAL`, etc.).
 
 - `make test` necesita libcheck (`check` + `pkg-config`); sin eso el link falla.
@@ -138,16 +150,16 @@ fallo y seguir con el resto: el informe final tiene que decir qué pasó y qué 
 ```sh
 make clean && make                                   # 1
 make test                                            # 2
-test/smoke.sh  bin/socks5d 1080                      # 3
-test/etapa1.sh bin/socks5d 1080                      # 4  (~30 s, baja 200 MB)
-test/etapa3.sh bin/socks5d 1080                      # 5  (~10 s, el caso 18 espera 5 s a propósito)
-test/etapa5.sh bin/socks5d 1080                      # 6
-test/etapa3.sh bin/socks5d 1080 valgrind             # 7  (2-3× más lento)
-test/etapa5.sh bin/socks5d 1080 valgrind             # 8
+test/e2e/smoke.sh  bin/socks5d 1080                      # 3
+test/e2e/etapa1.sh bin/socks5d 1080                      # 4  (~30 s, baja 200 MB)
+test/e2e/etapa3.sh bin/socks5d 1080                      # 5  (~10 s, el caso 18 espera 5 s a propósito)
+test/e2e/etapa5.sh bin/socks5d 1080                      # 6
+test/e2e/etapa3.sh bin/socks5d 1080 valgrind             # 7  (2-3× más lento)
+test/e2e/etapa5.sh bin/socks5d 1080 valgrind             # 8
 for t in bin/test/*_test; do valgrind -q --leak-check=full --error-exitcode=1 $t | tail -1; done   # 9
 make clean && make debug && make test                # 10 ASan/UBSan
-test/etapa3.sh bin/socks5d 1080                      # 11 bajo ASan/UBSan
-test/etapa5.sh bin/socks5d 1080                      # 12 bajo ASan/UBSan
+test/e2e/etapa3.sh bin/socks5d 1080                      # 11 bajo ASan/UBSan
+test/e2e/etapa5.sh bin/socks5d 1080                      # 12 bajo ASan/UBSan
 make clean
 ```
 
@@ -170,7 +182,7 @@ Cómo clasificar una falla:
 - `el origin no levantó` → falta `python3`. Entorno, no código.
 - `el proxy no levantó` / `el admin no levantó` → puerto ocupado. Los scripts usan `puerto`, `puerto+7000` (admin)
   y `puerto+17000` (origin); con `1080` el admin cae en `8080`. Reintentar con otro puerto base
-  (`test/etapa3.sh bin/socks5d 2080`). Entorno, no código.
+  (`test/e2e/etapa3.sh bin/socks5d 2080`). Entorno, no código.
 - `make test` no linkea (`cannot find -lcheck`) → falta `check` o `pkg-config`. Entorno.
 - `FAIL` en un caso con el proxy vivo → bug de código o del script. Guardar la línea `FAIL` completa (trae lo
   que llegó vs. lo esperado) y la sección `--- stderr del proxy:`.
@@ -297,7 +309,7 @@ Especificación completa en `docs/protocolo-admin.txt`. Texto por líneas (CRLF 
   `ADMIN_READ` (`recv`, parser, ejecuta). Arranca en `ADMIN_WRITE` con el saludo.
 - La lógica de sesión (`admin_session_*`) no toca sockets: escribe en un `buffer`. Las respuestas multilínea se
   generan por partes con un cursor (`admin_session_continue`), nunca se asume que entran enteras. Así se
-  prueba en `test/admin_test.c` sin red.
+  prueba en `test/unit/admin_test.c` sin red.
 - Contrato con las Etapas 3 y 4 (`struct admin_ops` en `admin.h`, punteros a función como `fd_handler`):
 
   ```c
@@ -328,14 +340,22 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
 
 ## 6. Convenciones de código
 
-- Estilo del esqueleto: 4 espacios, llaves K&R, `snake_case`, funciones `static` salvo las exportadas en `.h`,
-  `goto finally` para limpieza en funciones con varios recursos, `#define N(x) (sizeof(x)/sizeof((x)[0]))`.
-- Un módulo = `foo.c` + `foo.h` con include guard. El `.h` documenta la interfaz con comentarios estilo doxygen
+- Formato: el de `.clang-format` (base LLVM, 4 espacios, 100 columnas, llaves en la misma línea, **tipo de
+  retorno en la misma línea que el nombre**, `if (` con espacio). El código existente todavía tiene el estilo
+  del esqueleto (tipo de retorno en otra línea, `if(`): el reformateo de todo el código propio se hace más
+  adelante, en un solo commit, cuando estén mergeadas las ramas abiertas. Hasta entonces, **formatear solo lo
+  que uno cambia**: `git clang-format` antes de commitear (formatea las líneas modificadas respecto del índice).
+  No correr `make format` sobre todo el repo por ahora.
+- El código de la cátedra (`src/lib/`, `include/lib/`, `test/unit/tests.h`) no se reformatea nunca, para que
+  siga comparable con `docs/patches/` (sus carpetas tienen un `.clang-format` con `DisableFormat: true`).
+- `snake_case`, funciones `static` salvo las exportadas en `.h`, `goto finally` para limpieza en funciones con
+  varios recursos, `#define N(x) (sizeof(x)/sizeof((x)[0]))`.
+- Un módulo = `src/<subsistema>/foo.c` + `include/<subsistema>/foo.h` con include guard. El `.h` documenta la interfaz con comentarios estilo doxygen
   como el esqueleto.
 - Parsers: struct con `state` + campos parciales, función `*_parser_init`, `*_parser_feed(p, byte)` que devuelve
   el nuevo estado, `*_consume(buffer, parser, &error)` que alimenta desde un buffer, `*_is_done(state, &error)`,
   `*_marshall(buffer, ...)` para la respuesta. Copiar el patrón de `hello`.
-- Cada parser nuevo lleva su `test/foo_test.c` con libcheck que lo alimenta **de a un byte** y también con
+- Cada parser nuevo lleva su `test/unit/foo_test.c` con libcheck que lo alimenta **de a un byte** y también con
   mensajes inválidos.
 - Tests: cada caso prueba **una sola cosa**, y solo comportamiento protocolar y estándar (RFC 1928/1929,
   consigna, uso normal de clientes como curl). No agregar casos para escenarios raros (p. ej. un origin que
@@ -409,7 +429,7 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
 
 Mantener esta sección al día. Marcar con `[x]` lo terminado.
 
-- [x] Etapa 0 (cerrada 2026-11-24, rama `etapa-0` → `main`): patches aplicados, Makefile con deps automáticas, compila sin warnings, 7 suites de libcheck al 100 % (incluye `hello_test`), humo `test/smoke.sh` ok bajo valgrind y ASan/UBSan, `fcntl` y `stm.h` corregidos, `args` integrado en `main`, `hello` implementado, `socks5nio.c` compila con TODOs de etapa 1.
+- [x] Etapa 0 (cerrada 2026-11-24, rama `etapa-0` → `main`): patches aplicados, Makefile con deps automáticas, compila sin warnings, 7 suites de libcheck al 100 % (incluye `hello_test`), humo `test/e2e/smoke.sh` ok bajo valgrind y ASan/UBSan, `fcntl` y `stm.h` corregidos, `args` integrado en `main`, `hello` implementado, `socks5nio.c` compila con TODOs de etapa 1.
 - [x] Etapa 1 (cerrada 2026-12-05, ramas `etapa-1-request` → `etapa-1-proxy` → `main`): hello +
   request IPv4 + connecting + copy. Hito `curl --socks5 127.0.0.1:1080 http://1.1.1.1` ok (también HTTPS y
   keep-alive).
@@ -421,7 +441,7 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
     lado no tira el buffer hacia el otro, y al lado sano se le sigue leyendo para no cerrarle con RST);
     plazos por conexión + `socksv5_sweep` (CLOSING y espera tras `copy_fail` cierran en ≤ 6 s); Makefile
     rechaza `make clean all` y `make debug` sobre objetos normales, sin make recursivo.
-  - Verificado: 8 suites de libcheck (42 checks), `test/smoke.sh` y `test/etapa1.sh` normal, bajo valgrind
+  - Verificado: 8 suites de libcheck (42 checks), `test/e2e/smoke.sh` y `test/e2e/etapa1.sh` normal, bajo valgrind
     (0 errores, sin leaks) y con ASan/UBSan, en x86_64 (Ubuntu 22.04, gcc 11.4.0, valgrind 3.18.1). Última
     corrida: 2026-12-05. En la VM aarch64 pasó junto con la Etapa 3 (2026-12-05).
   - 2026-12-05: se borró de `etapa1.sh` el caso "origin cierra con RST mientras el cliente sigue mandando"
@@ -443,7 +463,7 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   - `users.{c,h}` (tabla de 64, contrato `admin_ops`), `auth.{c,h}` (parser + marshall, patrón `hello`),
     estados AUTH_READ/AUTH_WRITE en `socks5nio.c`, política del hello (con usuarios se exige `02`), `username`
     en `struct socks5` para el log, `main.c` carga `-u` y cablea `admin_ops`, `args.c` valida `-u`/`-a` (1..255).
-  - Tests: `users_test` (34), `auth_test` (22), `test/etapa3.sh` (21 casos). `etapa5.sh` prueba `USERS`,
+  - Tests: `users_test` (34), `auth_test` (22), `test/e2e/etapa3.sh` (21 casos). `etapa5.sh` prueba `USERS`,
     `ADDUSER`, `DELUSER`, `PASSWD` con la tabla real. `smoke.sh` y `etapa1.sh` pasan `-P` (pendiente de la 5).
   - Verificado el 2026-12-05 en x86_64 (contenedor Ubuntu 25.04) y en la VM aarch64 de referencia (secuencia
     completa de §4): `make` y `make debug` sin warnings, 13 suites al 100 % (también `CK_FORK=no`), `smoke.sh`,
@@ -464,7 +484,7 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   - `docs/protocolo-admin.txt` (versión 1), `config.{c,h}`, `admin_parser.{c,h}`, `admin.{c,h}`,
     `client/client.c`; cambios mínimos en `socks5nio.c` (buffers según `buffer_size`, plazo según
     `linger_timeout`), `main.c` (socket de admin) y `args.c` (`-a`).
-  - Tests: `config_test` (18), `admin_parser_test` (23), `admin_test` (34), `test/etapa5.sh` (26 casos).
+  - Tests: `config_test` (18), `admin_parser_test` (23), `admin_test` (34), `test/e2e/etapa5.sh` (26 casos).
   - Verificado el 2026-12-05 en x86_64 (Ubuntu 22.04, gcc 11.4.0, valgrind 3.18.1): `make` y `make debug` sin
     warnings, 11 suites de libcheck al 100 % (también con `CK_FORK=no`), `smoke.sh`, `etapa1.sh` y `etapa5.sh`
     normal, y todo eso bajo valgrind (0 errores, sin leaks) y con ASan/UBSan. En la VM aarch64 pasó junto con
@@ -503,8 +523,8 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
 - Siguiente: Etapa 2, en una rama `etapa-2` desde `main`. Primero el fix del aviso de DNS (§7),
   después IPv6 en CONNECTING, RESOLV con thread, iteración de `addrinfo`, errno → REP completo, timeout de
   connect con el mecanismo de plazos y `-l` con IPv6 en `main.c`.
-- Decisiones abiertas del grupo: `python3` como dependencia de test (§2.4, lo usan `test/etapa1.sh` y
-  `test/etapa5.sh`); `select` vs `poll` (§7). Decidido en la Etapa 3: con usuarios cargados se exige `0x02`.
+- Decisiones abiertas del grupo: `python3` como dependencia de test (§2.4, lo usan `test/e2e/etapa1.sh` y
+  `test/e2e/etapa5.sh`); `select` vs `poll` (§7). Decidido en la Etapa 3: con usuarios cargados se exige `0x02`.
   Decidido: el protocolo de admin es texto por líneas (estilo POP3), ver `docs/protocolo-admin.txt`.
 
 ## 10. Referencias

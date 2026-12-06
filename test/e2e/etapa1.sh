@@ -2,7 +2,7 @@
 # etapa1.sh - pruebas de integración de la Etapa 1 (proxy TCP SOCKS5, IPv4,
 #             sin autenticación) contra un origin HTTP local.
 #
-# Uso: test/etapa1.sh [bin/socks5d] [puerto] [valgrind]
+# Uso: test/e2e/etapa1.sh [bin/socks5d] [puerto] [valgrind]
 #
 #   valgrind  corre el proxy bajo `valgrind --leak-check=full
 #             --error-exitcode=1` (achica el archivo grande, ver BIG_MB).

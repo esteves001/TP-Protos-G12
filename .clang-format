@@ -1,0 +1,22 @@
+# Formato del código propio. Se aplica con `git clang-format` (solo líneas cambiadas)
+# o `make format` (todo el código propio). Ver AGENTS.md §6.
+BasedOnStyle: LLVM
+IndentWidth: 4
+ContinuationIndentWidth: 4
+ColumnLimit: 100
+# tipo de retorno en la misma línea que el nombre de la función
+BreakAfterReturnType: None
+# llaves en la misma línea, también en funciones
+BreakBeforeBraces: Attach
+# if (x), for (...), pero f(x)
+SpaceBeforeParens: ControlStatements
+PointerAlignment: Right
+AllowShortFunctionsOnASingleLine: None
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+IndentCaseLabels: true
+# los comentarios alineados del esqueleto (#include <x.h>  // memset) se respetan
+AlignTrailingComments: true
+ReflowComments: false
+# en C el orden de los includes puede importar
+SortIncludes: Never

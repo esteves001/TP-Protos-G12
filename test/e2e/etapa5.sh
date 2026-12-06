@@ -2,7 +2,7 @@
 # etapa5.sh - pruebas de integración de la Etapa 5 (protocolo de
 #             administración, configuración en caliente y cliente).
 #
-# Uso: test/etapa5.sh [bin/socks5d] [puerto] [valgrind]
+# Uso: test/e2e/etapa5.sh [bin/socks5d] [puerto] [valgrind]
 #
 #   valgrind  corre el proxy bajo `valgrind --leak-check=full
 #             --error-exitcode=1`.
