@@ -639,7 +639,7 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
     expone `ulen`/`plen`. No era bypass (hacía falta la credencial correcta primero) pero sí incorrección
     protocolar. Regresión en `users_test`, `auth_test` y `etapa3.sh` (casos 6-7). Va al informe.
   - `STATS` y el log de acceso quedaron para la etapa 4 (hecho).
-- [x] Etapa 4 (rama `etapa-4-metricas-log`, 2026-12-06): registro de acceso + métricas.
+- [x] Etapa 4 (cerrada 2026-12-06, rama `etapa-4-metricas-log` → `main`): registro de acceso + métricas.
   - `metrics.{h,c}` (9 contadores, contrato `admin_ops`), `log.{h,c}` (formato en §5), hooks en
     `socks5nio.c` (`request_reply` toma el `struct socks5` y ahí registra y cuenta; `struct connecting`
     eliminado), `main.c` (`metrics_init`, `metric_at`, stdout en modo línea). Detalle en
@@ -661,7 +661,11 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
       (§5, "Threads joinables"). Verificación: 30 corridas seguidas de `resolv_test` bajo valgrind limpias.
       Decisión que va al informe: un `pthread_join` acotado (sobre un thread que ya avisó) en el thread
       principal, a cambio de cerrar la carrera en vez de suprimirla.
-  - Verificado: pendiente de correr la secuencia de §4 en la VM aarch64 (y x86_64).
+  - Verificado el 2026-12-06 con la secuencia completa de §4 (incluidos 5b, 7b, 9b y 11b) en la VM aarch64
+    (Ubuntu 26.04, gcc 15.2.0, valgrind 3.26.0, puerto 2080) y en x86_64 (contenedor Ubuntu 25.04, gcc 14.2.0,
+    valgrind 3.24.0): 17 suites al 100 % (también bajo valgrind y ASan/UBSan), `resolv_test` 30/30 bajo
+    valgrind, smoke 5, etapa1 16, etapa2 19, etapa3 21, etapa4 20 y etapa5 26 `ok`; valgrind 0 errores;
+    ASan/UBSan sin reportes.
     Sin tests unitarios para los hooks en `socks5nio.c` (no hay harness de la stm): los cubre `etapa4.sh`.
   - Pendiente (etapa 6): `Listening on` / `Management on` todavía van a stdout.
 - [x] Etapa 5 (cerrada 2026-12-05, rama `etapa-5-admin` → `main`): protocolo de admin, servidor,
@@ -690,9 +694,8 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
 
 ### Estado actual (2026-12-06)
 
-- Ramas: `main` tiene las Etapas 1, 5, 3 y 2 completas (merges de `etapa-1-proxy`, `etapa-5-admin` y
-  `etapa-3-auth` el 2026-12-05, y de `etapa-2` el 2026-12-06). La Etapa 4 está en `etapa-4-metricas-log`
-  (2026-12-06), a la espera de la verificación en la VM antes del merge.
+- Ramas: `main` tiene las Etapas 1, 5, 3, 2 y 4 completas (merges de `etapa-1-proxy`, `etapa-5-admin` y
+  `etapa-3-auth` el 2026-12-05, y de `etapa-2` y `etapa-4-metricas-log` el 2026-12-06).
 - Regla: el `AGENTS.md` de `main` refleja siempre el estado completo del proyecto, incluido el trabajo que
   todavía está en otras ramas. Cada vez que se actualiza en una rama, llevar el mismo archivo a `main`.
 - Qué funciona: proxy SOCKS5 hacia destinos IPv4, IPv6 y FQDN (resolución en un thread, prueba todas las
@@ -701,11 +704,12 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   un reply de error, plazos por conexión, protocolo de admin en `127.0.0.1:8080` (`-L`, `-P`, `-a`),
   `CONFIG`/`SET` de `buffer_size`, `linger_timeout` y `connect_timeout` en caliente, cliente `bin/client`, autenticación
   usuario/contraseña (RFC 1929) exigida cuando hay `-u`, usuarios en caliente por el admin (`USERS`, `ADDUSER`,
-  `DELUSER`, `PASSWD`), registro de acceso en stdout y métricas por `STATS` (rama `etapa-4-metricas-log`).
+  `DELUSER`, `PASSWD`), registro de acceso en stdout y métricas por `STATS` (`bin/client stats`).
 - Qué no: timeouts de inactividad (hay plazo tras un error y para resolver/conectar), informe.
-- Verificado en las dos arquitecturas (x86_64 y VM aarch64) al cierre de la Etapa 3; repetir al cerrar cada
-  etapa (ver §7).
-- Siguiente: verificar y mergear la Etapa 4; Etapa 6 (timeouts de inactividad, stress).
+- Verificado en las dos arquitecturas (x86_64 y VM aarch64) al cierre de la Etapa 4 (2026-12-06); repetir al
+  cerrar cada etapa (ver §7).
+- Siguiente: Etapa 6 (timeouts de inactividad, stress, `select` vs `poll`, falso positivo de `pselect6` en
+  valgrind) y Etapa 7 (informe).
 - Decisiones abiertas del grupo: `python3` como dependencia de test (§2.4, lo usan `test/e2e/etapa1.sh` y
   `test/e2e/etapa5.sh`); `select` vs `poll` (§7). Decidido en la Etapa 3: con usuarios cargados se exige `0x02`.
   Decidido: el protocolo de admin es texto por líneas (estilo POP3), ver `docs/protocolo-admin.txt`.
