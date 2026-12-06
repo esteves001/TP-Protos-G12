@@ -61,16 +61,20 @@ https://claude.ai/artifact/QMrypgpZewyf7eTvTvWphU
 │   ├── socks5nio.c/h     struct socks5, fd_handler, tabla de estados, accept
 │   ├── hello.c/h         parser + marshall del hello (RFC 1928 §3)
 │   ├── request.c/h       parser + marshall del request/reply, errno → REP
+│   ├── config.c/h        configuración en runtime (tabla de claves con rango)
+│   ├── admin_parser.c/h  parser incremental de líneas del protocolo de admin
+│   ├── admin.c/h         servidor del protocolo de admin, sesión y contrato `admin_ops`
 │   ├── auth.c/h          parser + marshall user/pass (RFC 1929)        [pendiente, etapa 3]
 │   ├── users.c/h         tabla de usuarios mutable en runtime          [pendiente, etapa 3]
 │   ├── metrics.c/h       contadores                                    [pendiente, etapa 4]
-│   ├── log.c/h           registro de acceso                            [pendiente, etapa 4]
-│   └── admin.c/h         servidor del protocolo de administración      [pendiente, etapa 5]
-├── client/               cliente del protocolo de administración       [vacío, etapa 5]
-├── test/                 *_test.c (libcheck: buffer, hello, netutils, parser, parser_utils, request,
-│                         selector, stm), tests.h (helpers cátedra), smoke.sh, etapa1.sh; stress [etapa 6]
+│   └── log.c/h           registro de acceso                            [pendiente, etapa 4]
+├── client/
+│   └── client.c          cliente del protocolo de admin (bin/client, I/O bloqueante)
+├── test/                 *_test.c (libcheck: admin, admin_parser, buffer, config, hello, netutils, parser,
+│                         parser_utils, request, selector, stm), tests.h (helpers cátedra), smoke.sh,
+│                         etapa1.sh, etapa5.sh; stress [etapa 6]
 ├── docs/
-│   ├── protocolo-admin.txt   especificación del protocolo de admin (estilo RFC) [solo índice, etapa 5]
+│   ├── protocolo-admin.txt   especificación del protocolo de admin (estilo RFC, versión 1)
 │   ├── informe.pdf                                                     [pendiente, etapa 7]
 │   ├── cambios-esqueleto.md  registro de cambios sobre el código de la cátedra
 │   ├── consigna-20262-r0.txt consigna de la cátedra (Internet-Draft, rev 0)
@@ -91,15 +95,17 @@ make debug           # -O0 -g -fsanitize=address,undefined (si está definido)
 
 # correr
 ulimit -n 4096
-./bin/socks5d -p 1080 -P 8080 -u juan:1234
-./bin/client -P 8080 ...
+./bin/socks5d -p 1080 -P 8080 -a admin:secreto -u juan:1234
+./bin/client -P 8080 -a admin:secreto config            # también stats, users, adduser, deluser, passwd, set
+./bin/client -P 8080 -a admin:secreto set buffer_size 8192
 test/smoke.sh bin/socks5d 1080 [valgrind]   # humo: hello 05 01 00 → 05 00, 05 01 02 → 05 FF, SIGTERM → 0
 test/etapa1.sh bin/socks5d 1080 [valgrind]  # proxy contra origin local: 200 MB + RSS, REP 05/07/08, de a un byte, concurrencia
+test/etapa5.sh bin/socks5d 1080 [valgrind]  # admin en :8080 (puerto + 7000): AUTH, códigos, CONFIG/SET, pipelining, cliente
 
 # probar a mano
 curl --socks5-hostname juan:1234@127.0.0.1:1080 http://example.com   # manda el FQDN al proxy
 curl --socks5 127.0.0.1:1080 http://1.1.1.1                           # resuelve local, manda IP
-nc 127.0.0.1 8080                                                     # protocolo de admin si es texto
+nc 127.0.0.1 8080                                                     # protocolo de admin (texto, CRLF)
 
 # memoria
 valgrind --leak-check=full --show-leak-kinds=all ./bin/socks5d
@@ -107,11 +113,11 @@ valgrind --leak-check=full --show-leak-kinds=all ./bin/socks5d
 
 Entorno de referencia: VM Ubuntu 26.04 LTS, **aarch64**, gcc 15.2.0, GNU Make 4.4.1, valgrind 3.26.0, check 0.15.2.
 Dependencias: `build-essential git valgrind check pkg-config curl netcat-openbsd iperf3 xxd python3`
-(`python3` solo para `test/etapa1.sh`: origin HTTP local y cliente que detecta RST).
+(`python3` solo para `test/etapa1.sh` y `test/etapa5.sh`: origin HTTP local y clientes de prueba).
 El desarrollo se hace por SSH remoto sobre la VM; macOS no es target (faltan `MSG_NOSIGNAL`, etc.).
 
 - `make test` necesita libcheck (`check` + `pkg-config`); sin eso el link falla.
-- Cada verificación (`make test`, `smoke.sh`, `etapa1.sh`) se corre en tres variantes: normal, bajo valgrind
+- Cada verificación (`make test`, `smoke.sh`, `etapa1.sh`, `etapa5.sh`) se corre en tres variantes: normal, bajo valgrind
   (0 errores, sin leaks) y con ASan/UBSan (`make clean && make debug && make test`).
 - `make debug` requiere `make clean` antes: los `.o` de `make` no llevan ASan/UBSan y se mezclarían
   (el Makefile lo rechaza con un error). Escribe la marca `bin/.debug` antes de compilar cualquier objeto,
@@ -156,7 +162,7 @@ ejecuta `on_departure` del viejo y `on_arrival` del nuevo al saltar.
 | CONNECTING | OP_WRITE origin, OP_READ client | `connect` no bloqueante, `SO_ERROR` + `getpeername`; si falla, próxima `addrinfo`. Lo que mande el cliente va a c2o; su EOF se recuerda para COPY | REQUEST_WRITE |
 | REQUEST_WRITE | OP_WRITE client | manda `05 REP ...` (REP=00 solo si conectó) | COPY si ok, CLOSING si no |
 | COPY | READ/WRITE ambos | túnel bidireccional con backpressure; error de IO en un lado (`copy_fail`) = ese lado muere, se le entrega al otro lo que quedaba en el buffer y se descarta lo que mande hasta su EOF (con plazo) | DONE |
-| CLOSING | OP_READ client | tras un reply de error (`05 FF` o REP≠00): `shutdown(SHUT_WR)` y descartar hasta el EOF del cliente, para cerrar con FIN y no RST. Plazo `SOCKS5_LINGER_SECONDS` | DONE |
+| CLOSING | OP_READ client | tras un reply de error (`05 FF` o REP≠00): `shutdown(SHUT_WR)` y descartar hasta el EOF del cliente, para cerrar con FIN y no RST. Plazo `linger_timeout` (config) | DONE |
 | DONE / ERROR | — | `socksv5_done` | — |
 
 Cualquier estado pasa a ERROR ante error de I/O o de parseo.
@@ -202,8 +208,52 @@ de conexiones vivas (`active`, desde `socks5_new` hasta que se suelta la última
 `socksv5_sweep(selector)` después de cada `selector_select`; revisa la lista como mucho una vez por segundo y
 cierra con `socksv5_done` las conexiones con plazo vencido. El `select_timeout` es 1 s para que el sweep corra
 aunque no haya actividad. Hoy lo usan CLOSING y la espera del EOF del lado sano tras `copy_fail`
-(`SOCKS5_LINGER_SECONDS` = 5, así el cierre llega en ≤ 6 s; RFC 1928 §6 pide ≤ 10 s tras un REP de error).
+(`linger_timeout` de la config, 5 por defecto y como mucho 9, así el cierre llega en ≤ 10 s; RFC 1928 §6 pide
+≤ 10 s tras un REP de error).
 Es el mecanismo a reusar para el timeout de connect (etapa 2) y los de inactividad (etapa 6).
+
+### Configuración en runtime (config.c)
+
+Tabla `defs[]` de claves con nombre, rango y valor: `buffer_size` (1024–65536, 4096) y `linger_timeout`
+(1–9 s, 5). `config_get(CONFIG_*)` lee, `config_set(nombre, valor)` valida (`CONFIG_UNKNOWN_KEY`,
+`CONFIG_OUT_OF_RANGE`) y `config_entry(i, ...)` recorre para `CONFIG`. Para agregar una clave (timeout de connect
+en la etapa 2, inactividad en la etapa 6) alcanza con un valor nuevo en `enum config_key` y una fila en `defs[]`:
+el admin la lista y la deja cambiar sin tocarlo.
+
+`socks5_new` lee `buffer_size` al crear cada conexión: los dos buffers van al final de `struct socks5`
+(miembro flexible `raw_buff[]`, una sola alocación de `sizeof(struct socks5) + 2 * buffer_size`) y el tamaño queda
+en `s->buffer_size`. Si el `struct socks5` que sale del pool tiene otro tamaño, se libera y se aloca uno nuevo.
+Las conexiones abiertas conservan su tamaño. `linger_deadline` lee `linger_timeout` cada vez que fija un plazo.
+
+### Protocolo de administración (admin.c, admin_parser.c)
+
+Especificación completa en `docs/protocolo-admin.txt`. Texto por líneas (CRLF o LF, máx. 512 bytes), saludo
+`+OK`, respuestas `+OK`/`-ERR <código>`, multilínea terminadas en `.` con dot-stuffing, pipelining. Comandos:
+`AUTH`, `QUIT`, `STATS`, `USERS`, `ADDUSER`, `DELUSER`, `PASSWD`, `CONFIG`, `SET`.
+
+- `main.c` abre el socket pasivo con `admin_passive_socket(-L, -P)` (IPv4 o IPv6 literal, `inet_pton`) y lo
+  registra con `admin_passive_accept` y, en `data`, un `struct admin_server` (ops + credencial de `-a`).
+- Por conexión, un `struct admin_conn` (malloc, se libera en `handle_close`) con dos buffers de
+  `ADMIN_LINE_MAX` (512) bytes, el parser y una `stm` de dos estados: `ADMIN_WRITE` (vacía `wb`; si quedó una
+  respuesta multilínea a medias la continúa; si no, procesa lo que ya hay en `rb` antes de pedir `OP_READ`) y
+  `ADMIN_READ` (`recv`, parser, ejecuta). Arranca en `ADMIN_WRITE` con el saludo.
+- La lógica de sesión (`admin_session_*`) no toca sockets: escribe en un `buffer`. Las respuestas multilínea se
+  generan por partes con un cursor (`admin_session_continue`), nunca se asume que entran enteras. Así se
+  prueba en `test/admin_test.c` sin red.
+- Contrato con las Etapas 3 y 4 (`struct admin_ops` en `admin.h`, punteros a función como `fd_handler`):
+
+  ```c
+  enum admin_user_result (*user_add)   (const char *name, const char *pass);  // OK / EXISTS / FULL
+  enum admin_user_result (*user_del)   (const char *name);                    // OK / NOT_FOUND
+  enum admin_user_result (*user_passwd)(const char *name, const char *pass);  // OK / NOT_FOUND
+  bool (*user_at)  (size_t i, const char **name);                             // false al terminar
+  bool (*metric_at)(size_t i, const char **name, unsigned long long *value);  // false al terminar
+  ```
+
+  Resultados → códigos: `ADMIN_USER_EXISTS` 409, `ADMIN_USER_NOT_FOUND` 404, `ADMIN_USER_FULL` 507. Un puntero
+  en `NULL` responde 503. Hoy `main.c` los deja todos en `NULL`; las etapas 3 y 4 solo tienen que llenar la
+  estructura `admin_ops` de `main.c` con sus funciones. `STATS` debe incluir `historic_connections`,
+  `current_connections` y `bytes_transferred` (consigna §1.6).
 
 ### Estado compartido sin locks
 
@@ -230,9 +280,8 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
 - `recv`/`send` siempre con `MSG_NOSIGNAL` en `send` (evita SIGPIPE) o `signal(SIGPIPE, SIG_IGN)` en `main`.
 - Errores de `selector_*` se verifican siempre (`SELECTOR_SUCCESS`). Un fd nunca se cierra sin desregistrarlo
   antes (`selector_unregister_fd`), o `pselect` falla con `EBADF`.
-- No hardcodear tamaños de buffer ni timeouts: salen de la configuración en runtime, leídos al crear cada conexión.
-  Excepción temporal hasta la etapa 5 (todavía no existe la configuración en runtime): `SOCKS5_BUFFER_SIZE` y
-  `SOCKS5_LINGER_SECONDS` en `socks5nio.c`, marcados con `TODO(etapa-5)`.
+- No hardcodear tamaños de buffer ni timeouts: salen de la configuración en runtime (`config.c`), leídos al crear
+  cada conexión.
 - Logs de acceso a `stdout`, una línea por conexión: `fecha ISO 8601, usuario, ip:puerto cliente, destino tal
   como lo pidió (FQDN o IP), puerto, REP`. Mensajes de diagnóstico a `stderr`.
 - Commits chicos y frecuentes, en español o inglés pero consistente, con el nombre real del autor. La cátedra
@@ -247,7 +296,9 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
 - `listen(fd, 20)` en `main.c` era poco para el stress test. **Corregido** en la Etapa 0 (`listen(fd, 128)`).
 - `main.c`: `select_timeout` bajado de 10 s a 1 s y llamada a `socksv5_sweep` después de cada
   `selector_select` (ver "Plazos" en §5). Etapa 1.
-- `main.c` escucha solo en `AF_INET`. Debe soportar `-l` con IPv6.
+- `main.c` escucha solo en `AF_INET`. Debe soportar `-l` con IPv6. (El socket de admin ya acepta IPv6 literal.)
+- `main.c` y `args.c`: socket de admin y opción `-a <usuario>:<clave>` (Etapa 5). Detalle en
+  `docs/cambios-esqueleto.md`.
 - `stm.h` tenía un `struct selector_key *key;` global suelto. **Eliminado** en la Etapa 0.
 - `args.c` tiene `-N` (disectors). Probablemente sirva para apagar el sniffer de credenciales POP3
   (requisito 9 de la consigna, solo 2.ª entrega). Esperar el documento de parámetros de la cátedra.
@@ -313,14 +364,27 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
     quedó con 16 casos, uno por chequeo.
   - Pendientes que pasan a otras etapas: timeout de connect (etapa 2, con el mecanismo de plazos);
     timeouts de inactividad en HELLO/REQUEST/COPY (etapa 6); `SOCKS5_BUFFER_SIZE` y `SOCKS5_LINGER_SECONDS`
-    desde la configuración (etapa 5).
+    desde la configuración (hecho en la etapa 5).
 - [ ] Etapa 2: IPv6, FQDN con thread, iteración de addrinfo, errno → REP, escucha IPv6. **Antes de RESOLV**:
   resolver el aviso de DNS a la conexión equivocada (ver §7): guardar `data` en el job y compararlo con
   `item->data`, o descartar los jobs del fd al desregistrar.
 - [ ] Etapa 3: users + auth RFC 1929. Hito: `curl --socks5-hostname user:pass@...`.
 - [ ] Etapa 4: log de acceso + métricas.
-- [ ] Etapa 5: protocolo de admin (doc primero), servidor y cliente.
-- [ ] Etapa 6: timeouts, decisión poll vs select, stress tests, valgrind limpio. El stress tiene que responder
+- [x] Etapa 5 (2026-12-05, rama `etapa-5-admin`, **sin commitear ni mergear**): protocolo de admin, servidor,
+  configuración en caliente y cliente.
+  - `docs/protocolo-admin.txt` (versión 1), `config.{c,h}`, `admin_parser.{c,h}`, `admin.{c,h}`,
+    `client/client.c`; cambios mínimos en `socks5nio.c` (buffers según `buffer_size`, plazo según
+    `linger_timeout`), `main.c` (socket de admin) y `args.c` (`-a`).
+  - Tests: `config_test` (10), `admin_parser_test` (21), `admin_test` (29), `test/etapa5.sh` (22 casos).
+  - Verificado el 2026-12-05 en x86_64 (Ubuntu 22.04, gcc 11.4.0, valgrind 3.18.1): `make` y `make debug` sin
+    warnings, 11 suites de libcheck al 100 %, `smoke.sh`, `etapa1.sh` y `etapa5.sh` normal, bajo valgrind (0
+    errores, sin leaks) y con ASan/UBSan. Falta aarch64.
+  - Pendiente: cablear `admin_ops` en `main.c` cuando existan `users` (etapa 3) y `metrics` (etapa 4); hasta
+    entonces `STATS`, `USERS`, `ADDUSER`, `DELUSER` y `PASSWD` responden 503.
+- [ ] Etapa 6: timeouts, decisión poll vs select, stress tests, valgrind limpio. Seguridad del admin (code
+  review de la etapa 5): timeout de inactividad y límite de conexiones de admin (hoy una conexión sin `AUTH`
+  ocupa un fd para siempre); validar `-a` en `args.c` (usuario y clave no vacíos, bytes 0x21–0x7E, ≤ 255);
+  sacar "Management on TCP ..." de stdout (reservado al log de acceso). El stress tiene que responder
   (va al informe, lo exige la consigna): máxima cantidad de conexiones simultáneas y cómo se degrada el
   throughput.
 - [ ] Etapa 7: informe (11 secciones en orden), README, script de demo.
@@ -328,22 +392,25 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
 
 ### Estado actual (2026-12-05)
 
-- Ramas: `main` tiene la Etapa 1 completa (merge de `etapa-1-proxy`, 2026-12-05). Tests pasan sobre `main` en
-  las tres variantes en x86_64. No hay rama de trabajo abierta.
+- Ramas: `main` tiene la Etapa 1 completa (merge de `etapa-1-proxy`, 2026-12-05). La Etapa 5 está en
+  `etapa-5-admin` (desde `main`, sin commitear). Las Etapas 2, 3 y 4 las hacen otros integrantes en paralelo.
 - Regla: el `AGENTS.md` de `main` refleja siempre el estado completo del proyecto, incluido el trabajo que
   todavía está en otras ramas. Cada vez que se actualiza en una rama, llevar el mismo archivo a `main`.
 - Qué funciona: proxy SOCKS5 sin autenticación hacia destinos IPv4 (probado con HTTP, HTTPS y keep-alive;
   sirve para cualquier TCP), conexiones persistentes, backpressure, errores REP 05/07/08, cierre con FIN tras
   un reply de error, plazos por conexión.
+- En `etapa-5-admin` además: protocolo de admin en `127.0.0.1:8080` (`-L`, `-P`, `-a`), `CONFIG`/`SET` de
+  `buffer_size` y `linger_timeout` en caliente, cliente `bin/client`.
 - Qué no: FQDN e IPv6 (REP 08), usuario/contraseña (`05 01 02` → `05 FF`), timeout de connect y de
-  inactividad (solo hay plazo tras un error), log, métricas, admin, cliente, informe.
+  inactividad (solo hay plazo tras un error), log, métricas (y por eso `STATS` y los comandos de usuarios
+  del admin responden 503), informe.
 - Pendiente antes de la entrega: correr los tests en la VM aarch64 (se decidió mergear sin hacerlo, ver §7).
 - Siguiente: Etapa 2, en una rama `etapa-2` desde `main`. Primero el fix del aviso de DNS (§7),
   después IPv6 en CONNECTING, RESOLV con thread, iteración de `addrinfo`, errno → REP completo, timeout de
   connect con el mecanismo de plazos y `-l` con IPv6 en `main.c`.
-- Decisiones abiertas del grupo: `python3` como dependencia de test (§2.4, lo usa `test/etapa1.sh`);
-  `select` vs `poll` (§7); formato del protocolo de admin; política de auth (¿con usuarios cargados se exige
-  `0x02`?).
+- Decisiones abiertas del grupo: `python3` como dependencia de test (§2.4, lo usan `test/etapa1.sh` y
+  `test/etapa5.sh`); `select` vs `poll` (§7); política de auth (¿con usuarios cargados se exige `0x02`?).
+  Decidido: el protocolo de admin es texto por líneas (estilo POP3), ver `docs/protocolo-admin.txt`.
 
 ## 10. Referencias
 
