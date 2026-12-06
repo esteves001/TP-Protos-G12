@@ -108,6 +108,36 @@ loop sale. Si llega justo entre el chequeo de `done` y la entrada a `poll`, el s
 la espera (como mucho `select_timeout`, 1 s). Se acepta: el apagado no es urgente y evitarlo pediría
 escribir en el self-pipe desde el handler de la señal, pero el pipe es interno del selector.
 
+### 1.3 `EMFILE`/`ENFILE` en el accept: pausar el socket pasivo
+
+**El problema:** cuando el proceso llega a `RLIMIT_NOFILE`, `accept` falla con `EMFILE` (o `ENFILE` si
+es el sistema entero el que no tiene fds). La conexión sigue en el backlog del socket pasivo, así que en la
+vuelta siguiente el pasivo sigue "listo para leer", el selector vuelve a llamar al accept, falla otra vez,
+y así: el loop gira al 100 % de CPU sin atender nada nuevo hasta que se libere un fd. Medido con el código
+de `main` en la VM (`ulimit -n 64`, 80 clientes que no cierran): **200 de 200 ticks de CPU en 2 s**.
+
+**Qué se hace:** si `accept` falla con `EMFILE`/`ENFILE`, el pasivo pasa a `OP_NOOP` (`passive_pause`):
+`poll` deja de mirarlo y las conexiones esperan en el backlog (128). Al liberar una conexión (SOCKS o
+admin, en su `handle_close`, justo antes del `close` del fd) todos los pasivos pausados vuelven a
+`OP_READ` (`passive_resume`). Además `main.c` llama en cada vuelta a `passive_retry`, que reanuda como
+mucho una vez por segundo: cubre el caso `ENFILE`, en el que los fds los tiene otro proceso y puede que
+ninguna conexión propia se libere. Si siguen faltando fds, el accept falla una vez y se pausa de nuevo: un
+intento por segundo, no un loop.
+
+**Alternativas:**
+
+- *Reservar un fd* (abrir `/dev/null` al arrancar; ante `EMFILE`, cerrarlo, aceptar, cerrar la conexión y
+  reabrirlo; la técnica de libev/nginx). Saca a los clientes del backlog con un cierre inmediato en vez de
+  dejarlos esperando. Más código y una carrera con otros threads que abran fds (el de DNS); para el TP,
+  esperar en el backlog es mejor que rechazar.
+- *Dormir* un rato en el accept: bloquea el thread principal (prohibido, §2).
+- *No hacer nada*: CPU al 100 % hasta que se libere un fd.
+
+**Qué se pierde:** mientras está pausado, los clientes nuevos esperan en el backlog sin respuesta; si el
+backlog se llena, el kernel descarta los SYN y el cliente reintenta. El pasivo del admin se pausa junto con
+el de SOCKS (es el mismo límite de fds): sin fds libres el administrador tampoco entra hasta que se libere
+uno.
+
 ## 2. Cambios hechos
 
 ### Paso 1: `poll` en vez de `select`
@@ -195,6 +225,27 @@ Cómo se probó:
 - `etapa2.sh bin/socks5d 2080 valgrind` 10 veces seguidas en la VM aarch64 (el script que más fallaba
   por el falso positivo, porque levanta y mata 3 proxies): ver el resultado abajo, en 3.4.
 
+### Paso 3: `EMFILE`/`ENFILE` en el accept
+
+Archivos: `src/server/passive.c` e `include/server/passive.h` (`passive_out_of_fds`, `passive_pause`,
+`passive_resume`, `passive_retry`; el estado es una lista de a lo sumo cuatro fds pausados),
+`src/socks5/socks5nio.c` (`socksv5_passive_accept` pausa ante `EMFILE`/`ENFILE`; `socksv5_close`
+reanuda), `src/admin/admin.c` (lo mismo en `admin_passive_accept` y `admin_conn_close`), `src/server/main.c`
+(`passive_retry` después de `socksv5_sweep`). Antes de este paso hubo que arreglar el selector (3.5).
+
+Cómo se probó: `test/e2e/etapa6.sh`, sección EMFILE (proxy con `ulimit -n 64`, 80 clientes que mandan el
+hello y no cierran):
+
+1. el proxy llega a 64 fds abiertos y usa 0 de 200 ticks de CPU en 2 s (umbral: ≤ 25 %; antes, 200 de 200);
+2. sigue vivo;
+3. al cerrar 20 de los clientes atendidos, los primeros 15 que esperaban en el backlog reciben `05 00`;
+4. una sesión de admin abierta mientras no había fds recibe el saludo `+OK`;
+5. SIGTERM → 0.
+
+En la VM aarch64 (3 corridas) y en el contenedor x86_64: todo ok. Bajo valgrind los casos 3 y 4 se saltean
+(ver 3.6), los demás pasan con 0 errores y sin leaks. Además, la secuencia completa de los scripts
+anteriores sigue ok.
+
 ## 3. Complicaciones encontradas
 
 ### 3.1 El check con fd 1500 falla bajo valgrind
@@ -277,3 +328,28 @@ en el fd `RLIMIT_NOFILE - 1` (el límite que ve el proceso; bajo valgrind es men
 que despacharlo; con el código del paso 2 devuelve `SELECTOR_IO` (`EINVAL`). `selector_test` 15 → 16.
 Después del arreglo, el mismo experimento: `CPU en 2 s: 0 ticks de 200 (fds: 64)` y, al cerrar los
 clientes, el proxy vuelve a contestar `05 00`.
+
+### 3.6 Bajo valgrind, al quedarse sin fds se pierden algunas conexiones del backlog
+
+Síntoma (`test/e2e/etapa6.sh bin/socks5d 2080 valgrind`):
+
+```
+FAIL EMFILE: atendidos de entrada '48', esperando '32', atendidos al liberar '11' (esperaba 15)
+FAIL EMFILE: saludo del admin ''
+```
+
+Sin valgrind, en las dos arquitecturas, pasa siempre (15 de 15). Se repitió a mano bajo valgrind: de los
+pendientes, 20 recibieron `05 00` (uno por cada fd liberado), 6 siguieron esperando (no había más fds) y 5
+recibieron **RST**.
+
+Causa: valgrind se reserva los fds más altos del límite y le informa al programa un límite menor:
+`getrlimit` devuelve 52 con `ulimit -n 64` (se vio también con un programa de prueba: 1012 con 1024). Pero
+el kernel sigue con 64, y `accept` puede devolver un fd entre 52 y 63. `selector_register` lo rechaza con
+`SELECTOR_MAXFD` (el selector toma el máximo de `getrlimit`) y `socksv5_passive_accept` lo cierra: ese
+cliente recibe RST. Sin valgrind `getrlimit` y el kernel coinciden y un fd aceptado siempre es menor que el
+límite.
+
+Por qué quedó así: es una inconsistencia de valgrind, no del proxy. Bajo valgrind los casos 3 y 4 se
+saltean con un `skip` que dice cuántos se atendieron; los casos 1, 2 y 5 (CPU, proxy vivo, 0 errores de
+memoria y sin leaks en los caminos de pausa y reanudación) sí se verifican. La funcionalidad se verifica
+sin valgrind y con ASan/UBSan.

@@ -10,6 +10,7 @@
 
 #include "admin.h"
 #include "config.h"
+#include "passive.h"
 #include "stm.h"
 
 #define N(x) (sizeof(x)/sizeof((x)[0]))
@@ -416,6 +417,7 @@ admin_conn_write(struct selector_key *key) {
 static void
 admin_conn_close(struct selector_key *key) {
     free(ATTACHMENT(key));
+    passive_resume(key->s); // su fd queda libre (ver socksv5_close)
 }
 
 static const struct fd_handler admin_handler = {
@@ -433,6 +435,9 @@ admin_passive_accept(struct selector_key *key) {
 
     const int fd = accept(key->fd, (struct sockaddr *) &addr, &addr_len);
     if(fd == -1) {
+        if(passive_out_of_fds(errno)) {
+            passive_pause(key->s, key->fd); // ver socksv5_passive_accept
+        }
         goto fail;
     }
     if(selector_fd_set_nio(fd) == -1) {

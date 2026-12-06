@@ -6,6 +6,7 @@
 #include <netinet/in.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "passive.h"
@@ -55,4 +56,52 @@ fail:;
     close(fd);
     errno = err;
     return -1;
+}
+
+/**
+ * pasivos pausados por falta de fds. Hay a lo sumo tres (SOCKS en IPv4 e
+ * IPv6 y el admin). Solo se toca desde el thread del selector.
+ */
+#define PASSIVE_MAX_PAUSED 4
+static int      paused[PASSIVE_MAX_PAUSED];
+static unsigned paused_count = 0;
+
+bool passive_out_of_fds(const int err) {
+    return EMFILE == err || ENFILE == err;
+}
+
+void passive_pause(fd_selector s, const int fd) {
+    for (unsigned i = 0; i < paused_count; i++) {
+        if (paused[i] == fd) {
+            return; // ya estaba
+        }
+    }
+    if (paused_count == PASSIVE_MAX_PAUSED) {
+        return; // no pasa (hay tres pasivos); queda con OP_READ, como antes
+    }
+    if (SELECTOR_SUCCESS == selector_set_interest(s, fd, OP_NOOP)) {
+        paused[paused_count++] = fd;
+    }
+}
+
+void passive_resume(fd_selector s) {
+    for (unsigned i = 0; i < paused_count; i++) {
+        // si falla (no debería: el pasivo sigue registrado) no hay mucho
+        // más que hacer; el reintento periódico vuelve a probar
+        selector_set_interest(s, paused[i], OP_READ);
+    }
+    paused_count = 0;
+}
+
+void passive_retry(fd_selector s) {
+    static time_t last = 0;
+    if (0 == paused_count) {
+        return;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    if (ts.tv_sec != last) {
+        last = ts.tv_sec;
+        passive_resume(s);
+    }
 }

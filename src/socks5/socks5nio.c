@@ -28,6 +28,7 @@
 
 #include "stm.h"
 #include "socks5nio.h"
+#include "passive.h"
 #include"netutils.h"
 
 #define N(x) (sizeof(x)/sizeof((x)[0]))
@@ -504,6 +505,12 @@ socksv5_passive_accept(struct selector_key *key) {
     const int client = accept(key->fd, (struct sockaddr*) &client_addr,
                                                           &client_addr_len);
     if(client == -1) {
+        if(passive_out_of_fds(errno)) {
+            // sin fds la conexión queda en el backlog y el pasivo sigue
+            // listo: se deja de aceptar hasta que se libere una conexión
+            // (socksv5_close) o pase un segundo (passive_retry)
+            passive_pause(key->s, key->fd);
+        }
         goto fail;
     }
     if(selector_fd_set_nio(client) == -1) {
@@ -1582,6 +1589,9 @@ socksv5_block(struct selector_key *key) {
 static void
 socksv5_close(struct selector_key *key) {
     socks5_destroy(ATTACHMENT(key));
+    // el fd se cierra apenas vuelve esto: si un accept se había pausado
+    // por falta de fds, ya puede aceptar
+    passive_resume(key->s);
 }
 
 static void

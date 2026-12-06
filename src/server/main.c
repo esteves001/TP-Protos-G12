@@ -201,6 +201,7 @@ main(const int argc, char **argv) {
             goto finally;
         }
         socksv5_sweep(selector);
+        passive_retry(selector);
     }
     // salida normal por SIGTERM/SIGINT: err_msg queda en NULL y ret en 0.
     // (el esqueleto seteaba err_msg = "closing" y terminaba con perror y
