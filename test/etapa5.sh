@@ -30,10 +30,10 @@
 #  15. QUIT cierra la conexión
 #  16. dos clientes de admin a la vez
 #  17. STATS sin módulo de métricas -> 503
-#  18. USERS sin tabla de usuarios -> 503
-#  19. ADDUSER sin tabla de usuarios -> 503
-#  20. DELUSER sin tabla de usuarios -> 503
-#  21. PASSWD sin tabla de usuarios -> 503
+#  18. USERS sin usuarios cargados -> lista vacía
+#  19. ADDUSER -> +OK y USERS lo lista; repetido -> 409
+#  20. DELUSER inexistente -> 404; existente -> +OK
+#  21. PASSWD inexistente -> 404 (el camino feliz se prueba en etapa3.sh)
 #  22. bin/client config imprime las claves
 #  23. bin/client set sale con 0
 #  24. bin/client set deja el valor aplicado
@@ -229,12 +229,29 @@ got=$(line "$(admin "${AUTH}STATS\r\nQUIT\r\n")" 3)
 [ "${got:0:8}" = "-ERR 503" ] && ok "STATS sin métricas: $got" \
     || bad "STATS sin métricas: '$got'"
 
-# ---------------------------------------------------------------- 18-21. usuarios 503
-for cmd in "USERS" "ADDUSER juan 1234" "DELUSER juan" "PASSWD juan 5678"; do
-    got=$(line "$(admin "${AUTH}${cmd}\r\nQUIT\r\n")" 3)
-    [ "${got:0:8}" = "-ERR 503" ] && ok "${cmd%% *} sin tabla de usuarios: $got" \
-        || bad "${cmd%% *} sin tabla de usuarios: '$got'"
-done
+# ---------------------------------------------------------------- 18. USERS vacío
+out=$(admin "${AUTH}USERS\r\nQUIT\r\n")
+[ "$(line "$out" 3)" = "+OK" ] && [ "$(line "$out" 4)" = "." ] \
+    && ok "USERS sin usuarios cargados: lista vacía" \
+    || bad "USERS sin usuarios: '$(line "$out" 3) / $(line "$out" 4)'"
+
+# ---------------------------------------------------------------- 19. ADDUSER
+out=$(admin "${AUTH}ADDUSER juan 1234\r\nUSERS\r\nADDUSER juan otra\r\nQUIT\r\n")
+[ "$(line "$out" 3)" = "+OK" ] && [ "$(line "$out" 5)" = "juan" ] \
+    && [ "$(line "$out" 7 | cut -c1-8)" = "-ERR 409" ] \
+    && ok "ADDUSER: +OK, USERS lo lista, repetido -> $(line "$out" 7)" \
+    || bad "ADDUSER: '$(printf '%s' "$out" | sed -n '3,7p' | tr '\n' '|')'"
+
+# ---------------------------------------------------------------- 20. DELUSER
+out=$(admin "${AUTH}DELUSER pepe\r\nDELUSER juan\r\nQUIT\r\n")
+[ "$(line "$out" 3 | cut -c1-8)" = "-ERR 404" ] && [ "$(line "$out" 4)" = "+OK" ] \
+    && ok "DELUSER: inexistente -> $(line "$out" 3), existente -> +OK" \
+    || bad "DELUSER: '$(line "$out" 3) / $(line "$out" 4)'"
+
+# ---------------------------------------------------------------- 21. PASSWD
+got=$(line "$(admin "${AUTH}PASSWD pepe 5678\r\nQUIT\r\n")" 3)
+[ "${got:0:8}" = "-ERR 404" ] && ok "PASSWD inexistente: $got" \
+    || bad "PASSWD inexistente: '$got'"
 
 # ---------------------------------------------------------------- 22. client config
 out=$("$CLIENT" -L 127.0.0.1 -P "$ADMIN_PORT" -a "$CRED" config)
