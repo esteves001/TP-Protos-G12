@@ -17,6 +17,8 @@
 
 #include "socks5.h"
 #include "hello.h"
+#include "auth.h"
+#include "users.h"
 #include "request.h"
 #include "buffer.h"
 #include "config.h"
@@ -51,11 +53,42 @@ enum socks_v5state {
      *
      * Transiciones:
      *   - HELLO_WRITE  mientras queden bytes por enviar
-     *   - REQUEST_READ cuando se enviaron todos los bytes
+     *   - AUTH_READ    si se eligió usuario/contraseña (`05 02')
+     *   - REQUEST_READ si se eligió sin autenticación (`05 00')
      *   - CLOSING      si se respondió `05 FF' (ningún método aceptable)
      *   - ERROR        ante cualquier error (IO/parseo)
      */
     HELLO_WRITE,
+
+    /**
+     * recibe las credenciales del cliente (RFC 1929) y las valida contra la
+     * tabla de usuarios. Se entra con `auth_start', que antes de esperar
+     * OP_READ consume lo que el cliente haya mandado junto con el hello.
+     *
+     * Intereses:
+     *     - OP_READ sobre client_fd
+     *
+     * Transiciones:
+     *   - AUTH_READ  mientras el mensaje no esté completo
+     *   - AUTH_WRITE cuando está completo (con STATUS 00 o 01)
+     *   - ERROR      ante error de IO o mensaje mal formado (VER != 01,
+     *                ULEN/PLEN = 0): RFC 1929 no define reply para eso
+     */
+    AUTH_READ,
+
+    /**
+     * envía `01 STATUS' al cliente.
+     *
+     * Intereses:
+     *     - OP_WRITE sobre client_fd
+     *
+     * Transiciones:
+     *   - AUTH_WRITE   mientras queden bytes por enviar
+     *   - REQUEST_READ si STATUS = 00
+     *   - CLOSING      si STATUS != 00 (RFC 1929 §2: el servidor cierra)
+     *   - ERROR        ante error de IO
+     */
+    AUTH_WRITE,
 
     /**
      * recibe el request del cliente y lo procesa. Se entra con
@@ -162,6 +195,15 @@ struct hello_st {
     uint8_t               method;
 } ;
 
+/** usado por AUTH_READ, AUTH_WRITE */
+struct auth_st {
+    /** buffer utilizado para I/O */
+    buffer               *rb, *wb;
+    struct auth_parser    parser;
+    /** STATUS con el que se responde: SUCCESS o FAILURE */
+    uint8_t               status;
+};
+
 /** usado por REQUEST_READ, REQUEST_WRITE (client_fd) */
 struct request_st {
     /** buffer utilizado para I/O */
@@ -230,6 +272,11 @@ struct socks5 {
      * ya cerrada.
      */
     bool                          client_eof;
+    /**
+     * usuario autenticado (RFC 1929), vacío si el método fue `00'. Lo usa
+     * el registro de acceso (etapa 4). La clave no se guarda.
+     */
+    char                          username[AUTH_FIELD_MAX + 1];
     // TODO(etapa-2): origin_domain y el addrinfo actual
     // (origin_resolution_current) para iterar.
 
@@ -239,6 +286,7 @@ struct socks5 {
     /** estados para el client_fd */
     union {
         struct hello_st           hello;
+        struct auth_st            auth;
         struct request_st         request;
         struct copy               copy;
     } client;
@@ -445,12 +493,20 @@ fail:
 // HELLO
 ////////////////////////////////////////////////////////////////////////////////
 
-/** callback del parser utilizado en `read_hello' */
+/**
+ * callback del parser utilizado en `read_hello'. Política: si hay usuarios
+ * cargados se exige usuario/contraseña (`02'); si no hay, se acepta solo
+ * sin autenticación (`00'). Cualquier otro método ofrecido se ignora y, si
+ * no apareció el requerido, queda `FF'.
+ */
 static void
 on_hello_method(struct hello_parser *p, const uint8_t method) {
     uint8_t *selected  = p->data;
+    const uint8_t required = (users_count() > 0)
+                           ? SOCKS_HELLO_USERPASS
+                           : SOCKS_HELLO_NOAUTHENTICATION_REQUIRED;
 
-    if(SOCKS_HELLO_NOAUTHENTICATION_REQUIRED == method) {
+    if(required == method) {
        *selected = method;
     }
 }
@@ -529,6 +585,9 @@ static unsigned
 request_start(struct selector_key *key);
 
 static unsigned
+auth_start(struct selector_key *key);
+
+static unsigned
 closing_start(struct selector_key *key);
 
 /** escribe la respuesta del `hello' al cliente */
@@ -549,18 +608,134 @@ hello_write(struct selector_key *key) {
     } else {
         buffer_read_adv(d->wb, n);
         if(!buffer_can_read(d->wb)) {
-            if(SOCKS_HELLO_NO_ACCEPTABLE_METHODS == d->method) {
-                // closing_start pisa client.hello (union): `d' ya no vale.
-                ret = closing_start(key);
-            } else {
-                // TODO(etapa-3): AUTH_READ si el método elegido es USERPASS.
-                // request_start pisa client.hello (union): `d' ya no vale.
-                ret = request_start(key);
+            // auth_start/request_start/closing_start pisan client.hello
+            // (union): `d' ya no vale después de llamarlos.
+            switch(d->method) {
+                case SOCKS_HELLO_USERPASS:
+                    ret = auth_start(key);
+                    break;
+                case SOCKS_HELLO_NOAUTHENTICATION_REQUIRED:
+                    ret = request_start(key);
+                    break;
+                default:
+                    ret = closing_start(key);
+                    break;
             }
         }
     }
 
     return ret;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// AUTH (RFC 1929)
+////////////////////////////////////////////////////////////////////////////////
+
+/**
+ * el mensaje está completo y bien formado: decide el STATUS contra la tabla
+ * de usuarios, serializa el reply y pasa a OP_WRITE.
+ */
+static unsigned
+auth_process(struct selector_key *key) {
+    struct socks5 *s = ATTACHMENT(key);
+    struct auth_st *d = &s->client.auth;
+
+    if(users_check(d->parser.uname, d->parser.passwd)) {
+        d->status = SOCKS5_USERPASS_SUCCESS;
+        // uname ya está acotado a AUTH_FIELD_MAX y terminado en '\0'
+        strcpy(s->username, d->parser.uname);
+    } else {
+        d->status = SOCKS5_USERPASS_FAILURE;
+    }
+    if(-1 == auth_marshall(d->wb, d->status)) {
+        return ERROR;
+    }
+    if(SELECTOR_SUCCESS != selector_set_interest_key(key, OP_WRITE)) {
+        return ERROR;
+    }
+    return AUTH_WRITE;
+}
+
+/**
+ * consume lo que haya en rb. Si el mensaje terminó lo procesa; si no, pide
+ * OP_READ y espera el resto.
+ */
+static unsigned
+auth_parse(struct selector_key *key) {
+    struct auth_st *d = &ATTACHMENT(key)->client.auth;
+    bool error = false;
+
+    // auth_consume se detiene al terminar el mensaje: lo que el cliente
+    // haya mandado detrás (el request) queda en rb para request_start.
+    const enum auth_state st = auth_consume(d->rb, &d->parser, &error);
+    if(error) {
+        return ERROR;
+    }
+    if(auth_is_done(st, NULL)) {
+        return auth_process(key);
+    }
+    if(SELECTOR_SUCCESS != selector_set_interest_key(key, OP_READ)) {
+        return ERROR;
+    }
+    return AUTH_READ;
+}
+
+/**
+ * entrada al estado AUTH_READ. No es un on_arrival porque necesita devolver
+ * el próximo estado: si el cliente mandó las credenciales junto con el
+ * hello ya están en rb y no va a llegar ningún OP_READ para procesarlas.
+ */
+static unsigned
+auth_start(struct selector_key *key) {
+    struct socks5  *s = ATTACHMENT(key);
+    struct auth_st *d = &s->client.auth;
+
+    d->rb     = &s->read_buffer;
+    d->wb     = &s->write_buffer;
+    d->status = SOCKS5_USERPASS_FAILURE;
+    auth_parser_init(&d->parser);
+
+    return auth_parse(key);
+}
+
+/** lee bytes de las credenciales */
+static unsigned
+auth_read(struct selector_key *key) {
+    struct auth_st *d = &ATTACHMENT(key)->client.auth;
+    size_t   count;
+    uint8_t *ptr = buffer_write_ptr(d->rb, &count);
+
+    const ssize_t n = recv(key->fd, ptr, count, 0);
+    if(n > 0) {
+        buffer_write_adv(d->rb, n);
+        return auth_parse(key);
+    }
+    if(n == -1 && io_retry(errno)) {
+        return AUTH_READ;
+    }
+    return ERROR;               // EOF antes de completar, o error
+}
+
+/** escribe `01 STATUS' al cliente */
+static unsigned
+auth_write(struct selector_key *key) {
+    struct auth_st *d = &ATTACHMENT(key)->client.auth;
+    size_t   count;
+    uint8_t *ptr = buffer_read_ptr(d->wb, &count);
+
+    const ssize_t n = send(key->fd, ptr, count, MSG_NOSIGNAL);
+    if(n == -1) {
+        return io_retry(errno) ? AUTH_WRITE : ERROR;
+    }
+    buffer_read_adv(d->wb, n);
+    if(buffer_can_read(d->wb)) {
+        return AUTH_WRITE;      // send parcial: falta mandar el resto
+    }
+    // request_start/closing_start pisan client.auth (union): `d' ya no vale.
+    if(SOCKS5_USERPASS_SUCCESS == d->status) {
+        return request_start(key);
+    }
+    return closing_start(key);  // RFC 1929 §2: ante falla el servidor cierra
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1082,6 +1257,13 @@ static const struct state_definition client_statbl[] = {
     },{
         .state            = HELLO_WRITE,
         .on_write_ready   = hello_write,
+    },{
+        // sin on_arrival: se entra por auth_start (ver ahí por qué)
+        .state            = AUTH_READ,
+        .on_read_ready    = auth_read,
+    },{
+        .state            = AUTH_WRITE,
+        .on_write_ready   = auth_write,
     },{
         // sin on_arrival: se entra por request_start (ver ahí por qué)
         .state            = REQUEST_READ,
