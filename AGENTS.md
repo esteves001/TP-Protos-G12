@@ -726,7 +726,7 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   - Sabido, sin test (escenario raro): después de `QUIT` o del tercer `AUTH` fallido, si el cliente mandó
     más datos que quedaron sin leer, el `close` sale con RST y puede perderse la última respuesta. Arreglo:
     cierre como CLOSING (`shutdown` + descartar hasta EOF con plazo).
-- [x] Etapa 6 (rama `etapa-6`, sin mergear): escalabilidad, timeouts, seguridad del admin y stress.
+- [x] Etapa 6 (cerrada 2026-12-06, rama `etapa-6` → `main`): escalabilidad, timeouts, seguridad del admin y stress.
   **Todo el detalle (decisiones con alternativas, cambios por paso, complicaciones) está en
   `docs/etapa6.md`**; resultados del stress en `docs/stress-resultados.md`. Un commit por paso:
   - [x] Paso 1: `selector.c` con `poll` (misma interfaz), máximo según `RLIMIT_NOFILE`; dos bugs del
@@ -762,9 +762,8 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
 ### Estado actual (2026-12-06)
 
 - Ramas: `main` tiene las Etapas 1, 5, 3, 2 y 4 completas (merges de `etapa-1-proxy`, `etapa-5-admin` y
-  `etapa-3-auth` el 2026-12-05, y de `etapa-2` y `etapa-4-metricas-log` el 2026-12-06). La Etapa 6 está
-  completa en la rama `etapa-6` (8 pasos, verificada en las dos arquitecturas), **sin mergear ni pushear**:
-  falta la revisión del grupo.
+  `etapa-3-auth` el 2026-12-05, y de `etapa-2`, `etapa-4-metricas-log` y `etapa-6` el 2026-12-06). Las
+  Etapas 1 a 6 están completas en `main`.
 - Regla: el `AGENTS.md` de `main` refleja siempre el estado completo del proyecto, incluido el trabajo que
   todavía está en otras ramas. Cada vez que se actualiza en una rama, llevar el mismo archivo a `main`.
 - Qué funciona: proxy SOCKS5 hacia destinos IPv4, IPv6 y FQDN (resolución en un thread, prueba todas las
@@ -773,17 +772,17 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   un reply de error, plazos por conexión, protocolo de admin en `127.0.0.1:8080` (`-L`, `-P`, `-a`),
   `CONFIG`/`SET` de `buffer_size`, `linger_timeout` y `connect_timeout` en caliente, cliente `bin/client`, autenticación
   usuario/contraseña (RFC 1929) exigida cuando hay `-u`, usuarios en caliente por el admin (`USERS`, `ADDUSER`,
-  `DELUSER`, `PASSWD`), registro de acceso en stdout y métricas por `STATS` (`bin/client stats`). En
-  `etapa-6`: `poll` sin techo de 1024 fds (2000 clientes simultáneos probados), aviso de DNS por self-pipe,
+  `DELUSER`, `PASSWD`), registro de acceso en stdout y métricas por `STATS` (`bin/client stats`). Etapa 6:
+  `poll` sin techo de 1024 fds (2000 clientes simultáneos probados), aviso de DNS por self-pipe,
   accept pausado sin fds, timeouts de inactividad (`idle_timeout`), admin con timeout, límite de sesiones y
   `-a` validado, stdout solo con el registro, stress test con resultados.
 - Qué no: informe (Etapa 7), `-N` (2.ª entrega).
-- Verificado en las dos arquitecturas (x86_64 y VM aarch64) al cierre de la Etapa 6 (2026-12-06, rama
-  `etapa-6`); repetir al cerrar cada etapa (ver §7).
-- Siguiente: revisar y mergear `etapa-6`; Etapa 7 (informe: `docs/etapa6.md` y `docs/stress-resultados.md`
+- Verificado en las dos arquitecturas (x86_64 y VM aarch64) al cierre de la Etapa 6 (2026-12-06); repetir al
+  cerrar cada etapa (ver §7).
+- Siguiente: Etapa 7 (informe: `docs/etapa6.md` y `docs/stress-resultados.md`
   ya tienen el material de escalabilidad, timeouts y stress).
 - Decisiones abiertas del grupo: `python3` como dependencia de test (§2.4, lo usan los scripts de `test/e2e/` salvo `smoke.sh`).
-  Decidido en la Etapa 6 (pendiente de revisión del grupo): `poll` + self-pipe en vez
+  Decidido en la Etapa 6: `poll` + self-pipe en vez
   de `pselect` + señal, `idle_timeout` único de 120 s, 8 sesiones de admin. Decidido en la Etapa 3: con
   usuarios cargados se exige `0x02`.
   Decidido: el protocolo de admin es texto por líneas (estilo POP3), ver `docs/protocolo-admin.txt`.
