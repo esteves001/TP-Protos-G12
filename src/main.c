@@ -28,6 +28,7 @@
 #include "socks5.h"
 #include "selector.h"
 #include "socks5nio.h"
+#include "admin.h"
 
 static bool done = false;
 
@@ -48,6 +49,7 @@ main(const int argc, char **argv) {
     const char       *err_msg = NULL;
     selector_status   ss      = SELECTOR_SUCCESS;
     fd_selector selector      = NULL;
+    int         admin_fd      = -1;
 
     // TODO(etapa-2): escuchar IPv6 (-l con dirección IPv6 / dual stack).
     struct sockaddr_in addr;
@@ -79,6 +81,17 @@ main(const int argc, char **argv) {
     if (listen(server, 128) < 0) {
         err_msg = "unable to listen";
         goto finally;
+    }
+
+    admin_fd = admin_passive_socket(args.mng_addr, args.mng_port);
+    if(admin_fd < 0) {
+        err_msg = "unable to open management socket";
+        goto finally;
+    }
+    fprintf(stdout, "Management on TCP %s:%u\n", args.mng_addr,
+            (unsigned) args.mng_port);
+    if(NULL == args.admin.name) {
+        fprintf(stderr, "sin credencial de management (-a): todo AUTH va a fallar\n");
     }
 
     // registrar sigterm es útil para terminar el programa normalmente.
@@ -123,6 +136,26 @@ main(const int argc, char **argv) {
         err_msg = "registering fd";
         goto finally;
     }
+    static const struct admin_ops admin_ops = {
+        .user_add    = NULL,
+        .user_del    = NULL,
+        .user_passwd = NULL,
+        .user_at     = NULL,
+        .metric_at   = NULL,
+    };
+    struct admin_server admin_server = {
+        .ops  = &admin_ops,
+        .user = args.admin.name,
+        .pass = args.admin.pass,
+    };
+    const struct fd_handler admin = {
+        .handle_read       = admin_passive_accept,
+    };
+    ss = selector_register(selector, admin_fd, &admin, OP_READ, &admin_server);
+    if(ss != SELECTOR_SUCCESS) {
+        err_msg = "registering management fd";
+        goto finally;
+    }
     for(;!done;) {
         err_msg = NULL;
         ss = selector_select(selector);
@@ -157,6 +190,9 @@ finally:
 
     if(server >= 0) {
         close(server);
+    }
+    if(admin_fd >= 0) {
+        close(admin_fd);
     }
     return ret;
 }

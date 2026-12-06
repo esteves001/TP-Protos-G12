@@ -10,7 +10,7 @@ Consigna de la cátedra: [`docs/consigna-20262-r0.txt`](docs/consigna-20262-r0.t
 ## Compilar
 
 ```sh
-make            # bin/socks5d (y bin/client cuando client/ tenga fuentes)
+make            # bin/socks5d y bin/client
 make test       # compila y corre todos los tests de libcheck (test/*_test.c)
 make clean
 make clean && make debug   # -O0 -g -fsanitize=address,undefined (requiere clean previo)
@@ -20,25 +20,60 @@ Flags: `-std=c11 -pedantic -Wall -Wextra -D_POSIX_C_SOURCE=200809L`. Compila sin
 Las dependencias entre `.c` y headers se generan solas (`-MMD -MP`).
 
 Dependencias (Ubuntu): `build-essential git valgrind check pkg-config curl netcat-openbsd iperf3 xxd python3`
-(`python3` solo lo usa `test/etapa1.sh`).
+(`python3` solo lo usan `test/etapa1.sh` y `test/etapa5.sh`).
 Target: Linux. macOS no es target.
 
 ## Verificar
 
 ```sh
-make test                                   # tests unitarios (buffer, hello, netutils, parser, parser_utils, selector, stm)
+make test                                   # tests unitarios (admin, admin_parser, buffer, config, hello, netutils,
+                                            # parser, parser_utils, request, selector, stm)
 test/smoke.sh bin/socks5d 1080              # humo: hello 05 01 00 → 05 00; 05 01 02 → 05 FF; SIGTERM → exit 0
 test/smoke.sh bin/socks5d 1080 "valgrind --leak-check=full --error-exitcode=1"
-make clean && make debug && test/smoke.sh bin/socks5d 1080   # mismo humo con ASan/UBSan
+test/etapa1.sh bin/socks5d 1080 [valgrind]  # proxy contra un origin local (python3 -m http.server)
+test/etapa5.sh bin/socks5d 1080 [valgrind]  # protocolo de admin en :8080 (puerto + 7000) y bin/client
+make clean && make debug && make test       # tests unitarios con ASan/UBSan; después los scripts de nuevo
 ```
 
 ## Ejecutar
 
 ```sh
 ulimit -n 4096
-./bin/socks5d -p 1080 -P 8080 -u juan:1234
-./bin/client -P 8080 ...
+./bin/socks5d -p 1080 -P 8080 -a admin:secreto -u juan:1234
 ```
+
+Opciones de `socks5d`:
+
+| Opción | Qué hace | Default |
+|---|---|---|
+| `-l <dirección>` | dirección del proxy SOCKS | `0.0.0.0` |
+| `-p <puerto>` | puerto del proxy SOCKS | `1080` |
+| `-L <dirección>` | dirección del servicio de administración (IPv4 o IPv6 literal) | `127.0.0.1` |
+| `-P <puerto>` | puerto del servicio de administración | `8080` |
+| `-a <usuario>:<clave>` | credencial de administración. Sin ella el servicio escucha pero todo `AUTH` falla | — |
+| `-u <usuario>:<clave>` | usuario del proxy (hasta 10) | — |
+| `-h`, `-v` | ayuda y versión | |
+
+### Cliente de administración
+
+`bin/client [-L dirección] [-P puerto] [-a usuario:clave] COMANDO [ARG]...` con las mismas `-L`, `-P` y `-a`
+que el servidor. Imprime los datos en stdout y los errores en stderr. Sale con 0 si el servidor respondió
+`+OK`, 1 si respondió `-ERR` y 2 ante un error de uso o de conexión.
+
+```sh
+./bin/client -a admin:secreto config                  # buffer_size 4096 / linger_timeout 5
+./bin/client -a admin:secreto set buffer_size 8192    # tamaño de buffer de las conexiones nuevas
+./bin/client -a admin:secreto set linger_timeout 3    # segundos de espera tras un reply de error (1-9)
+./bin/client -a admin:secreto stats                   # métricas
+./bin/client -a admin:secreto users                   # usuarios del proxy
+./bin/client -a admin:secreto adduser juan 1234
+./bin/client -a admin:secreto passwd juan 5678
+./bin/client -a admin:secreto deluser juan
+```
+
+El protocolo es texto por líneas y también se puede usar a mano con `nc 127.0.0.1 8080` (ver
+`docs/protocolo-admin.txt`). Mientras no estén las etapas de usuarios y métricas, `stats`, `users`, `adduser`,
+`deluser` y `passwd` responden `-ERR 503`.
 
 Probar a mano:
 
@@ -53,13 +88,13 @@ curl --socks5 127.0.0.1:1080 http://1.1.1.1                           # IP direc
 |---|---|
 | Servidor `socks5d` | `src/` |
 | Cliente del protocolo de admin | `client/` |
-| Tests libcheck y `smoke.sh` | `test/` |
+| Tests libcheck, `smoke.sh`, `etapa1.sh`, `etapa5.sh` | `test/` |
 | Cambios hechos al esqueleto de la cátedra | `docs/cambios-esqueleto.md` |
 | Especificación protocolo de admin | `docs/protocolo-admin.txt` |
 | Informe | `docs/informe.pdf` |
 | Consigna de la cátedra | `docs/consigna-20262-r0.txt` |
 | Patches originales del esqueleto (ya aplicados en la historia git) | `docs/patches/` |
-| Binarios y objetos | `bin/` (ignorado por git) |
+| Binarios (`bin/socks5d`, `bin/client`) y objetos | `bin/` (ignorado por git) |
 
 ## Materiales de la cátedra
 

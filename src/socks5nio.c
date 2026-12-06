@@ -19,6 +19,7 @@
 #include "hello.h"
 #include "request.h"
 #include "buffer.h"
+#include "config.h"
 
 #include "stm.h"
 #include "socks5nio.h"
@@ -121,7 +122,7 @@ enum socks_v5state {
      *   - ERROR solo ante error del selector. Un error de IO en un fd
      *           cierra ese lado (copy_fail): se sigue vaciando hacia el
      *           otro lo que ya estaba en el buffer y se descarta lo que el
-     *           otro mande hasta su EOF, con plazo SOCKS5_LINGER_SECONDS.
+     *           otro mande hasta su EOF, con plazo linger_timeout (config).
      */
     COPY,
 
@@ -130,7 +131,7 @@ enum socks_v5state {
      * REP != 00). Ya se hizo shutdown(SHUT_WR) del client_fd: el cliente
      * recibió el reply seguido de FIN. Se espera su EOF descartando lo que
      * mande, para que el close() no genere un RST que le haga perder el
-     * reply. Plazo: SOCKS5_LINGER_SECONDS (RFC 1928 §6 pide cerrar a lo
+     * reply. Plazo: linger_timeout de la config (RFC 1928 §6 pide cerrar a lo
      * sumo 10 s después del reply); vencido, socksv5_sweep cierra igual.
      *
      * Intereses:
@@ -203,19 +204,6 @@ struct copy {
     struct copy           *other;
 };
 
-/** tamaño de los buffers de cada conexión */
-// TODO(etapa-5): leer de la configuración en runtime al crear la conexión.
-#define SOCKS5_BUFFER_SIZE 4096
-
-/**
- * segundos que se espera el EOF de un peer después de cerrarle nuestro lado
- * por un error (CLOSING, o el lado sano tras copy_fail). RFC 1928 §6 pide
- * cerrar a lo sumo 10 s después de un reply de error; socksv5_sweep revisa
- * los plazos una vez por segundo, así que el cierre llega en <= 6 s.
- */
-// TODO(etapa-5): leer de la configuración en runtime.
-#define SOCKS5_LINGER_SECONDS 5
-
 /*
  * Si bien cada estado tiene su propio struct que le da un alcance
  * acotado, disponemos de la siguiente estructura para hacer una única
@@ -260,8 +248,6 @@ struct socks5 {
         struct copy               copy;
     } orig;
 
-    /** buffers para ser usados read_buffer, write_buffer.*/
-    uint8_t raw_buff_a[SOCKS5_BUFFER_SIZE], raw_buff_b[SOCKS5_BUFFER_SIZE];
     buffer read_buffer, write_buffer;
 
     /** cantidad de referencias a este objeto. si es uno se debe destruir */
@@ -278,6 +264,10 @@ struct socks5 {
 
     /** siguiente en el pool */
     struct socks5 *next;
+
+    size_t  buffer_size;
+    /** buffers para ser usados read_buffer, write_buffer.*/
+    uint8_t raw_buff[];
 };
 
 /**
@@ -327,10 +317,11 @@ now_seconds(void) {
     return ts.tv_sec;
 }
 
-/** la conexión se cierra sola si el peer no termina en SOCKS5_LINGER_SECONDS */
+/** la conexión se cierra sola si el peer no termina en linger_timeout (config) */
 static void
 linger_deadline(struct socks5 *s) {
-    s->deadline = now_seconds() + SOCKS5_LINGER_SECONDS;
+    s->deadline = now_seconds()
+                + (time_t) config_get(CONFIG_LINGER_TIMEOUT);
 }
 
 /** declaración forward: definida después de client_statbl */
@@ -981,8 +972,8 @@ copy_start(struct selector_key *key) {
  * Al otro lado se le sigue leyendo, pero descartando (ver copy_read): si se
  * dejara de leerle, al cerrar quedarían datos suyos sin leer y Linux
  * cerraría con RST, que puede hacerle perder lo último que se le entregó.
- * copy_next le pone plazo a esa espera (SOCKS5_LINGER_SECONDS) cuando ya no
- * queda nada por entregarle.
+ * copy_next le pone plazo a esa espera (linger_timeout de la config) cuando
+ * ya no queda nada por entregarle.
  */
 static unsigned
 copy_fail(struct selector_key *key, struct copy *d) {
@@ -1045,7 +1036,7 @@ copy_write(struct selector_key *key) {
  * tenían sin leer: el cliente vería "connection reset" en vez del reply.
  * Por eso se hace shutdown(SHUT_WR) (el FIN sale justo detrás del reply) y
  * se espera el EOF del cliente leyendo solo cuando el selector avisa. Si no
- * llega en SOCKS5_LINGER_SECONDS, socksv5_sweep cierra igual.
+ * llega en linger_timeout (config), socksv5_sweep cierra igual.
  */
 static unsigned
 closing_start(struct selector_key *key) {
@@ -1124,20 +1115,27 @@ static const struct state_definition client_statbl[] = {
  */
 static struct socks5 *
 socks5_new(int client_fd) {
-    struct socks5 *ret;
+    const size_t   size = config_get(CONFIG_BUFFER_SIZE);
+    struct socks5 *ret  = NULL;
 
-    if(pool == NULL) {
-        ret = malloc(sizeof(*ret));
-    } else {
+    if(pool != NULL) {
         ret       = pool;
         pool      = pool->next;
         ret->next = 0;
         pool_size--;
+        if(ret->buffer_size != size) {
+            socks5_destroy_(ret);
+            ret = NULL;
+        }
+    }
+    if(ret == NULL) {
+        ret = malloc(sizeof(*ret) + 2 * size);
     }
     if(ret == NULL) {
         goto finally;
     }
     memset(ret, 0x00, sizeof(*ret));
+    ret->buffer_size = size;
 
     ret->origin_fd       = -1;
     ret->client_fd       = client_fd;
@@ -1148,8 +1146,8 @@ socks5_new(int client_fd) {
     ret->stm    .states    = client_statbl;
     stm_init(&ret->stm);
 
-    buffer_init(&ret->read_buffer,  N(ret->raw_buff_a), ret->raw_buff_a);
-    buffer_init(&ret->write_buffer, N(ret->raw_buff_b), ret->raw_buff_b);
+    buffer_init(&ret->read_buffer,  size, ret->raw_buff);
+    buffer_init(&ret->write_buffer, size, ret->raw_buff + size);
 
     ret->references = 1;
     active_add(ret);
