@@ -20,6 +20,12 @@ enum config_key {
      * (segundos)
      */
     CONFIG_CONNECT_TIMEOUT,
+    /**
+     * inactividad (segundos): plazo para terminar el handshake SOCKS (HELLO,
+     * AUTH y REQUEST, desde el accept) y, en COPY, tiempo máximo sin que
+     * pase un byte en ninguna dirección. También la sesión de admin.
+     */
+    CONFIG_IDLE_TIMEOUT,
 };
 
 enum config_status {

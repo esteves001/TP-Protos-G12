@@ -65,10 +65,11 @@ que el servidor. Imprime los datos en stdout y los errores en stderr. Sale con 0
 `+OK`, 1 si respondió `-ERR` y 2 ante un error de uso o de conexión.
 
 ```sh
-./bin/client -a admin:secreto config                  # buffer_size 4096 / linger_timeout 5 / connect_timeout 10
+./bin/client -a admin:secreto config                  # buffer_size 4096 / linger_timeout 5 / connect_timeout 10 / idle_timeout 120
 ./bin/client -a admin:secreto set buffer_size 8192    # tamaño de buffer de las conexiones nuevas
 ./bin/client -a admin:secreto set linger_timeout 3    # segundos de espera tras un reply de error (1-9)
 ./bin/client -a admin:secreto set connect_timeout 5   # segundos para resolver y por intento de connect (1-60)
+./bin/client -a admin:secreto set idle_timeout 300    # inactividad: handshake y túnel sin tráfico (1-3600)
 ./bin/client -a admin:secreto stats                   # métricas
 ./bin/client -a admin:secreto users                   # usuarios del proxy
 ./bin/client -a admin:secreto adduser juan 1234

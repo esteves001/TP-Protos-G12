@@ -21,6 +21,15 @@
 #   3. al cerrar 20 clientes, los que esperaban en el backlog reciben el hello
 #   4. una sesión de admin que esperaba en el backlog recibe el saludo
 #   5. SIGTERM -> exit 0 (bajo valgrind: sin errores ni leaks)
+#   Timeouts de inactividad (proxy con -u juan:1234, idle_timeout 2 por SET)
+#   6. SET idle_timeout 2 por el admin
+#   7. HELLO: un cliente que no manda nada se cierra a los ~2 s
+#   8. AUTH: después del hello, sin mandar la autenticación, se cierra a los ~2 s
+#   9. REQUEST: autenticado, sin mandar el request, se cierra a los ~2 s
+#  10. el plazo del handshake no se renueva con cada byte (de a un byte por segundo)
+#  11. COPY: un túnel sin tráfico se cierra a los ~2 s
+#  12. COPY: un túnel con un byte cada 0,5 s sigue vivo 4 s (el plazo se renueva)
+#  13. SIGTERM -> exit 0
 set -u
 
 BIN=${1:-bin/socks5d}
@@ -111,6 +120,51 @@ stop_proxy() {
 
 echo "ulimit -n $(ulimit -n)${MODE:+, $MODE}"
 
+# "\x05\x01..." del puerto en network order
+port_bytes() {
+    printf '\\x%02x\\x%02x' $(($1 >> 8)) $(($1 & 255))
+}
+
+# conecta al proxy, manda $1 (escapes de printf) de a $2 bytes por segundo
+# (0 = todo junto), lee hasta $3 bytes de respuesta y después, si $4 no está
+# vacío, lo manda (escapes de printf) y espera a que el proxy cierre.
+# Imprime "<hex de la respuesta> <segundos hasta el cierre>" (desde que
+# terminó de mandar); "<hex> timeout" si no cerró en 15 s.
+timed_close() {
+    python3 -I - "$PORT" "$(printf "$1" | od -An -tx1 | tr -d ' \n')" "$2" "$3" \
+        "$(printf "${4:-}" | od -An -tx1 | tr -d ' \n')" <<'PY'
+import socket, sys, time
+port, rate, want = int(sys.argv[1]), int(sys.argv[3]), int(sys.argv[4])
+data, after = bytes.fromhex(sys.argv[2]), bytes.fromhex(sys.argv[5])
+c = socket.create_connection(("127.0.0.1", port))
+c.settimeout(15)
+got = b""
+t0 = time.monotonic()
+try:
+    if rate == 0:
+        c.sendall(data)
+    else:
+        for i in range(0, len(data), rate):
+            c.sendall(data[i:i + rate])
+            time.sleep(1)
+    while len(got) < want:
+        b = c.recv(want - len(got))
+        if not b:
+            break
+        got += b
+    if after:
+        c.sendall(after)
+    t0 = time.monotonic()
+    while c.recv(4096):
+        pass
+    print(got.hex() or "-", "%.1f" % (time.monotonic() - t0))
+except socket.timeout:
+    print(got.hex() or "-", "timeout")
+except OSError:
+    print(got.hex() or "-", "%.1f" % (time.monotonic() - t0))
+PY
+}
+
 # ================================================================ EMFILE
 # 80 clientes contra un proxy con 64 fds: unos 55 se aceptan y el resto
 # queda en el backlog (listen 128). Sin el arreglo, accept fallaba con
@@ -197,6 +251,119 @@ fi
 
 # ---------------------------------------------------------------- 5. SIGTERM
 stop_proxy "EMFILE"
+
+# ================================================================ TIMEOUTS
+# origin: con "drip" manda un byte cada 0,5 s ocho veces y cierra (4 s de
+# túnel con tráfico); con otra cosa no hace nada hasta que el proxy cierre
+timeout 300 python3 -I - "$ORIGIN_PORT" <<'EOF' &
+import socket, sys, threading, time
+srv = socket.create_server(("127.0.0.1", int(sys.argv[1])))
+def serve(c):
+    with c:
+        try:
+            if c.recv(16).startswith(b"drip"):
+                for _ in range(8):
+                    c.sendall(b"x")
+                    time.sleep(0.5)
+            else:
+                c.recv(16)
+        except OSError:
+            pass
+while True:
+    c, _ = srv.accept()
+    threading.Thread(target=serve, args=(c,), daemon=True).start()
+EOF
+origin_pid=$!
+start_proxy "" -u juan:1234
+wait_port "$ORIGIN_PORT" || { bad "el origin no levantó en $ORIGIN_PORT"; exit 1; }
+HELLO='\x05\x01\x02'
+AUTH_OK='\x01\x04juan\x041234'
+CONNECT='\x05\x01\x00\x01\x7f\x00\x00\x01'"$(port_bytes "$ORIGIN_PORT")"
+# "a los ~2 s": idle_timeout 2 y el sweep revisa una vez por segundo, así
+# que entre 1 y 4,5 s (bajo valgrind hasta 7)
+LO=1.0
+HI=4.5
+[ "$MODE" = valgrind ] && HI=7.0
+in_range() {   # $1 entre LO y HI
+    awk -v t="$1" -v lo="$LO" -v hi="$HI" 'BEGIN { exit !(t ~ /^[0-9.]+$/ && t >= lo && t <= hi) }'
+}
+
+# ---------------------------------------------------------------- 6. SET
+got=$("$CLIENT" -L 127.0.0.1 -P "$ADMIN_PORT" -a "$CRED" set idle_timeout 2 2>&1); rc=$?
+[ $rc -eq 0 ] && ok "SET idle_timeout 2 por el admin" \
+    || bad "SET idle_timeout 2: rc=$rc '$got'"
+
+# ---------------------------------------------------------------- 7. HELLO
+read -r rep t <<< "$(timed_close '' 0 0)"
+in_range "$t" && ok "inactividad en HELLO: cerró a los $t s" \
+    || bad "inactividad en HELLO: '$rep' '$t'"
+
+# ---------------------------------------------------------------- 8. AUTH
+read -r rep t <<< "$(timed_close "$HELLO" 0 2)"
+if [ "$rep" = 0502 ] && in_range "$t"; then
+    ok "inactividad en AUTH: hello 05 02 y cerró a los $t s"
+else
+    bad "inactividad en AUTH: '$rep' '$t'"
+fi
+
+# ---------------------------------------------------------------- 9. REQUEST
+read -r rep t <<< "$(timed_close "${HELLO}${AUTH_OK}" 0 4)"
+if [ "$rep" = 05020100 ] && in_range "$t"; then
+    ok "inactividad en REQUEST: autenticado y cerró a los $t s"
+else
+    bad "inactividad en REQUEST: '$rep' '$t'"
+fi
+
+# ---------------------------------------------------------------- 10. de a un byte
+# hello (3 bytes) + auth (11) de a un byte por segundo: 14 s si el plazo se
+# renovara con cada byte; tiene que cortar antes de terminar
+t0=$(date +%s)
+read -r rep t <<< "$(timed_close "${HELLO}${AUTH_OK}" 1 4)"
+dt=$(( $(date +%s) - t0 ))
+if [ "$rep" != 05020100 ] && [ "$dt" -le 9 ]; then
+    ok "el plazo del handshake no se renueva con cada byte: cortó a los $dt s"
+else
+    bad "handshake de a un byte: respuesta '$rep', $dt s"
+fi
+
+# ---------------------------------------------------------------- 11. COPY idle
+read -r rep t <<< "$(timed_close "${HELLO}${AUTH_OK}${CONNECT}" 0 14 'idle\n')"
+if [ "${rep:0:12}" = 050201000500 ] && in_range "$t"; then
+    ok "inactividad en COPY: túnel sin tráfico cerrado a los $t s"
+else
+    bad "inactividad en COPY: '$rep' '$t'"
+fi
+
+# ---------------------------------------------------------------- 12. COPY renovado
+got=$(timeout 20 python3 -I - "$PORT" "$ORIGIN_PORT" <<'EOF'
+import socket, struct, sys, time
+c = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+c.sendall(b"\x05\x01\x02" + b"\x01\x04juan\x041234"
+          + b"\x05\x01\x00\x01\x7f\x00\x00\x01" + struct.pack("!H", int(sys.argv[2])))
+r = b""
+while len(r) < 14:
+    r += c.recv(14 - len(r))
+t0 = time.monotonic()
+c.sendall(b"drip\n")
+data = b""
+while True:
+    b = c.recv(16)
+    if not b:
+        break
+    data += b
+print(len(data), "%.1f" % (time.monotonic() - t0))
+EOF
+)
+read -r n t <<< "$got"
+if [ "$n" = 8 ] && awk -v t="$t" 'BEGIN { exit !(t >= 3.5) }'; then
+    ok "COPY con un byte cada 0,5 s: los 8 bytes en $t s (más que idle_timeout)"
+else
+    bad "COPY con tráfico: '$got' (esperaba 8 bytes en >= 3.5 s)"
+fi
+
+# ---------------------------------------------------------------- 13. SIGTERM
+stop_proxy "timeouts"
+kill "$origin_pid" 2>/dev/null; wait "$origin_pid" 2>/dev/null; origin_pid=
 
 [ $fail -eq 0 ] && echo "== etapa6: todo ok" || echo "== etapa6: HUBO FALLAS"
 exit $fail

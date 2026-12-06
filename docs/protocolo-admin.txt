@@ -297,6 +297,14 @@ Tabla de contenidos
       vez por segundo y se aplica a los plazos que se fijen después del
       cambio.
 
+   idle_timeout
+      Segundos de inactividad tolerados.  Una conexión SOCKS tiene ese
+      plazo desde que se acepta para completar la negociación (saludo,
+      autenticación y pedido); el plazo no se renueva con cada byte.  Ya
+      establecido el túnel, se cierra si pasan esos segundos sin que
+      viaje ningún byte en ninguna dirección.  Rango 1 a 3600.  Valor inicial 120.  Se revisa una vez por
+      segundo y se aplica a los plazos que se fijen después del cambio.
+
    Versiones futuras PUEDEN agregar claves.  Los clientes DEBEN ignorar
    las que no conocen al leer CONFIG.
 
@@ -352,6 +360,7 @@ Tabla de contenidos
       S: buffer_size 4096
       S: linger_timeout 5
       S: connect_timeout 10
+      S: idle_timeout 120
       S: .
       C: SET buffer_size 8192
       S: +OK
@@ -399,6 +408,7 @@ Tabla de contenidos
       buffer_size 4096
       linger_timeout 5
       connect_timeout 10
+      idle_timeout 120
       $ bin/client -a admin:secreto set buffer_size 70000
       -ERR 422 valor invalido o fuera de rango
       $ echo $?

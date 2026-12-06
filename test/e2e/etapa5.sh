@@ -19,7 +19,7 @@
 #   4. comando antes de AUTH -> 401
 #   5. comando desconocido -> 400
 #   6. línea de más de 512 bytes -> 413
-#   7. CONFIG lista buffer_size, linger_timeout y connect_timeout
+#   7. CONFIG lista buffer_size, linger_timeout, connect_timeout e idle_timeout
 #   8. SET buffer_size válido -> +OK
 #   9. CONFIG refleja el SET anterior
 #  10. SET fuera de rango -> 422
@@ -148,9 +148,9 @@ got=$(line "$(admin "${long}\r\nQUIT\r\n")" 2)
 
 # ---------------------------------------------------------------- 7. CONFIG
 out=$(admin "${AUTH}CONFIG\r\nQUIT\r\n")
-keys=$(printf '%s\n' "$out" | sed -n '4,6p' | cut -d' ' -f1 | tr '\n' ' ')
-if [ "$(line "$out" 3)" = "+OK" ] && [ "$keys" = "buffer_size linger_timeout connect_timeout " ] \
-   && [ "$(line "$out" 7)" = "." ]; then
+keys=$(printf '%s\n' "$out" | sed -n '4,7p' | cut -d' ' -f1 | tr '\n' ' ')
+if [ "$(line "$out" 3)" = "+OK" ] && [ "$keys" = "buffer_size linger_timeout connect_timeout idle_timeout " ] \
+   && [ "$(line "$out" 8)" = "." ]; then
     ok "CONFIG lista: $keys"
 else
     bad "CONFIG: '$out'"
@@ -263,7 +263,7 @@ got=$(line "$(admin "${AUTH}PASSWD pepe 5678\r\nQUIT\r\n")" 3)
 # ---------------------------------------------------------------- 22. client config
 out=$("$CLIENT" -L 127.0.0.1 -P "$ADMIN_PORT" -a "$CRED" config)
 keys=$(printf '%s\n' "$out" | cut -d' ' -f1 | tr '\n' ' ')
-[ "$keys" = "buffer_size linger_timeout connect_timeout " ] && ok "client config imprime: $keys" \
+[ "$keys" = "buffer_size linger_timeout connect_timeout idle_timeout " ] && ok "client config imprime: $keys" \
     || bad "client config: '$out'"
 
 # ---------------------------------------------------------------- 23. client set rc

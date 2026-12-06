@@ -28,6 +28,20 @@ START_TEST(test_config_connect_timeout_range) {
 }
 END_TEST
 
+START_TEST(test_config_default_idle_timeout) {
+    ck_assert_uint_eq(120, config_get(CONFIG_IDLE_TIMEOUT));
+}
+END_TEST
+
+START_TEST(test_config_idle_timeout_range) {
+    ck_assert_int_eq(CONFIG_OUT_OF_RANGE, config_set("idle_timeout", "0"));
+    ck_assert_int_eq(CONFIG_OUT_OF_RANGE, config_set("idle_timeout", "3601"));
+    ck_assert_int_eq(CONFIG_OK, config_set("idle_timeout", "3600"));
+    ck_assert_uint_eq(3600, config_get(CONFIG_IDLE_TIMEOUT));
+    ck_assert_int_eq(CONFIG_OK, config_set("idle_timeout", "120"));
+}
+END_TEST
+
 START_TEST (test_config_set_ok) {
     ck_assert_int_eq(CONFIG_OK, config_set("buffer_size", "8192"));
 }
@@ -98,15 +112,17 @@ START_TEST (test_config_key_case_sensitive) {
 END_TEST
 
 START_TEST (test_config_entries_names) {
-    const char   *names[3];
+    const char   *names[4];
     unsigned long value;
 
     config_entry(0, &names[0], &value);
     config_entry(1, &names[1], &value);
     config_entry(2, &names[2], &value);
+    config_entry(3, &names[3], &value);
     ck_assert_str_eq("buffer_size", names[0]);
     ck_assert_str_eq("linger_timeout", names[1]);
     ck_assert_str_eq("connect_timeout", names[2]);
+    ck_assert_str_eq("idle_timeout", names[3]);
 }
 END_TEST
 
@@ -114,7 +130,7 @@ START_TEST (test_config_entries_end) {
     const char   *name;
     unsigned long value;
 
-    ck_assert(!config_entry(3, &name, &value));
+    ck_assert(!config_entry(4, &name, &value));
 }
 END_TEST
 
@@ -137,6 +153,8 @@ suite(void) {
     tcase_add_test(tc, test_config_default_linger_timeout);
     tcase_add_test(tc, test_config_default_connect_timeout);
     tcase_add_test(tc, test_config_connect_timeout_range);
+    tcase_add_test(tc, test_config_default_idle_timeout);
+    tcase_add_test(tc, test_config_idle_timeout_range);
     tcase_add_test(tc, test_config_set_ok);
     tcase_add_test(tc, test_config_set_applies);
     tcase_add_test(tc, test_config_set_min);

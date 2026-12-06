@@ -127,8 +127,9 @@ intento por segundo, no un loop.
 **Alternativas:**
 
 - *Reservar un fd* (abrir `/dev/null` al arrancar; ante `EMFILE`, cerrarlo, aceptar, cerrar la conexión y
-  reabrirlo; la técnica de libev/nginx). Saca a los clientes del backlog con un cierre inmediato en vez de
-  dejarlos esperando. Más código y una carrera con otros threads que abran fds (el de DNS); para el TP,
+  reabrirlo; la técnica que recomienda la documentación de libev y que usa libuv). Saca a los clientes del
+  backlog con un cierre inmediato en vez de dejarlos esperando. (nginx hace algo parecido a lo elegido:
+  deja de aceptar un rato y vuelve a probar.) Más código y una carrera con otros threads que abran fds (el de DNS); para el TP,
   esperar en el backlog es mejor que rechazar.
 - *Dormir* un rato en el accept: bloquea el thread principal (prohibido, §2).
 - *No hacer nada*: CPU al 100 % hasta que se libere un fd.
@@ -137,6 +138,44 @@ intento por segundo, no un loop.
 backlog se llena, el kernel descarta los SYN y el cliente reintenta. El pasivo del admin se pausa junto con
 el de SOCKS (es el mismo límite de fds): sin fds libres el administrador tampoco entra hasta que se libere
 uno.
+
+### 1.4 Timeouts de inactividad: una clave, `idle_timeout` (1–3600 s, 120 por defecto)
+
+**Qué:** una conexión SOCKS tiene `idle_timeout` segundos desde el accept para terminar el handshake
+(HELLO, AUTH y REQUEST). Ese plazo **no se renueva** con cada byte. En COPY, el plazo arranca al entrar y
+**se renueva con cada byte** que pasa en cualquier dirección (`recv` o `send` con `n > 0`). Se reusa el
+mecanismo de plazos de las etapas 1 y 2 (`s->deadline` + `socksv5_sweep`, una vez por segundo): vencido,
+el sweep cierra la conexión con `socksv5_done`, como ya hacía en CLOSING.
+
+**Por qué el handshake no se renueva:** si se renovara con cada byte, un cliente que manda un byte cada
+`idle_timeout - 1` segundos (un *slowloris*) retendría dos fds durante horas (hello + auth + request son
+hasta ~1000 bytes). Un cliente real termina el handshake en milisegundos, así que un plazo total no le
+cuesta nada. En COPY sí se renueva: una descarga larga puede tardar mucho más que `idle_timeout` y lo que
+importa es que no esté parada.
+
+**Los otros estados** ya tenían plazo: RESOLV y cada intento de CONNECTING usan `connect_timeout` (que
+pisa el de inactividad; al terminar cada intento vuelve a 0); CLOSING y la espera después de `copy_fail`
+usan `linger_timeout`. HELLO_WRITE, AUTH_WRITE y REQUEST_WRITE mandan respuestas de 2 a 22 bytes que
+entran siempre en el buffer del socket: no se quedan esperando. Para que el tráfico no renueve la espera
+de `linger_timeout` (lo que manda el lado sano después de `copy_fail` se descarta), `struct socks5` lleva
+un flag `lingering`; antes esa condición se deducía de `deadline == 0`, que ya no vale porque en COPY
+siempre hay plazo.
+
+**Una sola clave o dos:** lo más simple que cumple es una clave (la consigna §1.7 menciona "timeouts" como
+algo configurable en caliente, sin más). Dos (handshake y túnel) permitirían un handshake corto y un túnel
+largo; con una sola, el valor es un compromiso.
+
+**Valor por defecto, 120 s:** más que el keep-alive de los servidores HTTP comunes (nginx 75 s, Apache 5 s)
+y que el de Firefox (115 s), así que en una conexión HTTP persistente casi siempre cierra primero un
+extremo y no el proxy. Y acota a 2 minutos lo que un cliente callado en el handshake retiene sus fds.
+**Rango 1–3600:** 1 s sirve para los tests; más de una hora sin un byte no es "inactividad" sino una
+conexión olvidada, y para sesiones largas sin tráfico (SSH) lo correcto es el keep-alive de la aplicación
+(`ServerAliveInterval`).
+
+**Qué se pierde:** una sesión interactiva por el proxy (SSH, IMAP IDLE) sin keep-alive se corta a los
+2 minutos sin tráfico (configurable con `SET idle_timeout`). Un cambio por `SET` se aplica a los plazos que
+se fijen después: una conexión en el handshake conserva el suyo; en COPY toma el nuevo con el próximo byte.
+La resolución es de un segundo: con `idle_timeout 2` la conexión se cierra entre 2 y 3 s.
 
 ## 2. Cambios hechos
 
@@ -246,6 +285,29 @@ En la VM aarch64 (3 corridas) y en el contenedor x86_64: todo ok. Bajo valgrind 
 (ver 3.6), los demás pasan con 0 errores y sin leaks. Además, la secuencia completa de los scripts
 anteriores sigue ok.
 
+### Paso 4: timeouts de inactividad
+
+Archivos:
+
+- `include/server/config.h`, `src/server/config.c`: `CONFIG_IDLE_TIMEOUT`, fila `idle_timeout` (1–3600,
+  120) en `defs[]`. El admin la lista y la deja cambiar sin tocarlo (diseño de la Etapa 5).
+- `src/socks5/socks5nio.c`: `idle_deadline(s)`; se llama en `socks5_new` (plazo del handshake), en
+  `copy_start` y en `copy_read`/`copy_write` con `n > 0` si no está `lingering`. `copy_next` usa el flag
+  `lingering` para fijar una sola vez el plazo de `linger_timeout`. El `default` del sweep ya cerraba.
+- `docs/protocolo-admin.txt` (clave nueva, ejemplos de `CONFIG`), `README.md`.
+
+Cómo se probó:
+
+- `config_test` 20 → 22 (default 120; rango 0 y 3601 rechazados, 3600 aceptado). `admin_test`: el check de
+  `CONFIG` multilínea incluye `idle_timeout` (lo fija con `SET` antes). `etapa5.sh` casos 7 y 22: cuatro
+  claves.
+- `test/e2e/etapa6.sh`, sección de timeouts (proxy con `-u juan:1234`, `SET idle_timeout 2` por el
+  cliente de admin, origin propio que retiene la conexión o manda un byte cada 0,5 s): HELLO, AUTH y
+  REQUEST sin completar se cierran a los ~2 s; un handshake mandado de a un byte por segundo se corta antes
+  de terminar (no se renueva); un túnel sin tráfico se cierra a los ~2 s; un túnel con un byte cada 0,5 s
+  recibe sus 8 bytes en 4 s (el plazo se renovó). Ok en aarch64, bajo valgrind (0 errores, sin leaks) y en
+  x86_64; `etapa1.sh` a `etapa5.sh` siguen ok.
+
 ## 3. Complicaciones encontradas
 
 ### 3.1 El check con fd 1500 falla bajo valgrind
@@ -353,3 +415,12 @@ Por qué quedó así: es una inconsistencia de valgrind, no del proxy. Bajo valg
 saltean con un `skip` que dice cuántos se atendieron; los casos 1, 2 y 5 (CPU, proxy vivo, 0 errores de
 memoria y sin leaks en los caminos de pausa y reanudación) sí se verifican. La funcionalidad se verifica
 sin valgrind y con ASan/UBSan.
+
+### 3.7 Un heredoc dentro de otro (al escribir los tests)
+
+Al agregar la sección de timeouts a `etapa6.sh` con un script de Python que reemplazaba texto (pasado por un
+heredoc `<<'EOF'`), el texto a insertar tenía a su vez heredocs `<<'EOF'` (el origin y los clientes de
+prueba en Python): el primero cortó el exterior y el resto de las líneas fue a parar al shell
+(`parse error near '||'`). No se modificó nada (se verificó con `git status`). Se escribió la sección en un
+archivo aparte y se insertó desde ahí. Queda como nota para quien siga editando los scripts: dentro de
+`etapa6.sh` los heredocs de Python usan `EOF` y `PY`.

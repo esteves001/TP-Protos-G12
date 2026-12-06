@@ -34,6 +34,19 @@ static struct config_def defs[] = {
         .max   = 60,
         .value = 10,
     },
+    {
+        // 120 s: más que el keep-alive de los servidores HTTP comunes (nginx
+        // 75 s, Apache 5 s) y que el de Firefox (115 s), así casi siempre
+        // cierra primero un extremo y no el proxy; y acota cuánto ocupa sus
+        // fds un cliente que se queda callado en el handshake. Hasta 1 h:
+        // para sesiones largas sin tráfico (SSH) conviene el keep-alive de
+        // la aplicación. Ver docs/etapa6.md.
+        .key   = CONFIG_IDLE_TIMEOUT,
+        .name  = "idle_timeout",
+        .min   = 1,
+        .max   = 3600,
+        .value = 120,
+    },
 };
 
 static struct config_def *
