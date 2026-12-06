@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# etapa2.sh - pruebas de integración de la Etapa 2 (destinos IPv6 y FQDN)
+#             contra un origin HTTP local.
+#
+# Uso: test/e2e/etapa2.sh [bin/socks5d] [puerto] [valgrind]
+#
+#   valgrind  corre el proxy bajo `valgrind --leak-check=full
+#             --error-exitcode=1`.
+#
+# Variables de entorno opcionales:
+#   ORIGIN_PORT  puerto del origin local          (default: puerto + 17000)
+#   ADMIN_PORT   puerto del protocolo de admin   (default: puerto + 7000)
+#
+# Necesita loopback IPv6 (::1): el origin escucha ahí.
+#
+# Verifica:
+#   1. curl --socks5 a http://[::1]:puerto (ATYP 04)
+#   2. request ATYP 04 a mano: REP 00 con BND ::1 (ATYP 04) y el GET pasa
+#   3. ATYP 04 a un puerto cerrado -> REP 05 con BND 0.0.0.0:0
+#   4. SIGTERM -> el proxy termina con 0 (bajo valgrind: sin errores ni leaks)
+set -u
+
+BIN=${1:-bin/socks5d}
+PORT=${2:-1080}
+MODE=${3:-}
+ORIGIN_PORT=${ORIGIN_PORT:-$((PORT + 17000))}
+ADMIN_PORT=${ADMIN_PORT:-$((PORT + 7000))}
+
+fail=0
+tmp=$(mktemp -d)
+proxy_pid=
+origin_pid=
+
+cleanup() {
+    for p in $(jobs -p) $origin_pid $proxy_pid; do
+        kill "$p" 2>/dev/null
+    done
+    wait 2>/dev/null
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+ok()   { echo "ok   $*"; }
+bad()  { echo "FAIL $*"; fail=1; }
+
+# wait_port host puerto
+wait_port() {
+    for _ in $(seq 1 80); do
+        nc -z "$1" "$2" 2>/dev/null && return 0
+        sleep 0.25
+    done
+    return 1
+}
+
+proxy_alive() {
+    kill -0 "$proxy_pid" 2>/dev/null
+}
+
+# "\x05\x01..." del puerto en network order
+port_bytes() {
+    printf '\\x%02x\\x%02x' $(($1 >> 8)) $(($1 & 255))
+}
+
+# hex de lo que devuelve el proxy
+hex() {
+    od -An -tx1 | tr -d ' \n'
+}
+
+# ::1 en DST.ADDR (16 bytes)
+IPV6_LOOPBACK='\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01'
+
+# ---------------------------------------------------------------- origin
+mkdir -p "$tmp/www"
+echo "hola-mundo" > "$tmp/www/index.txt"
+
+python3 -m http.server "$ORIGIN_PORT" --bind ::1 -d "$tmp/www" \
+    >/dev/null 2>&1 &
+origin_pid=$!
+
+# ---------------------------------------------------------------- proxy
+if [ "$MODE" = valgrind ]; then
+    valgrind --leak-check=full --show-leak-kinds=all --error-exitcode=1 \
+        --log-file="$tmp/valgrind.log" \
+        "$BIN" -l 127.0.0.1 -p "$PORT" -P "$ADMIN_PORT" >"$tmp/proxy.out" 2>"$tmp/proxy.err" &
+else
+    "$BIN" -l 127.0.0.1 -p "$PORT" -P "$ADMIN_PORT" >"$tmp/proxy.out" 2>"$tmp/proxy.err" &
+fi
+proxy_pid=$!
+
+wait_port ::1 "$ORIGIN_PORT"   || { bad "el origin no levantó en [::1]:$ORIGIN_PORT (¿hay IPv6?)"; exit 1; }
+wait_port 127.0.0.1 "$PORT"    || { bad "el proxy no levantó en $PORT"; exit 1; }
+echo "proxy pid $proxy_pid en :$PORT, origin en [::1]:$ORIGIN_PORT${MODE:+, $MODE}"
+
+SOCKS="--socks5 127.0.0.1:$PORT"
+
+# ---------------------------------------------------------------- 1. curl IPv6
+got=$(curl -sS -m 10 $SOCKS "http://[::1]:$ORIGIN_PORT/index.txt" 2>&1)
+if [ "$got" = "hola-mundo" ]; then
+    ok "curl --socks5 a http://[::1]:$ORIGIN_PORT"
+else
+    bad "curl --socks5 a [::1]: '$got'"
+fi
+
+# ---------------------------------------------------------------- 2. ATYP 04 a mano
+printf "\x05\x01\x00\x05\x01\x00\x04${IPV6_LOOPBACK}$(port_bytes "$ORIGIN_PORT")GET /index.txt HTTP/1.0\r\n\r\n" \
+    | nc -N -w 10 127.0.0.1 "$PORT" > "$tmp/v6.out"
+head=$(head -c 24 "$tmp/v6.out" | hex)
+# 05 00 | 05 00 00 04 ::1 BND.PORT (efímero, no se compara)
+if [ "${head:0:44}" = "0500""05000004""00000000000000000000000000000001" ] \
+   && grep -q "hola-mundo" "$tmp/v6.out"; then
+    ok "ATYP 04: REP 00 con BND [::1] y el GET pasa ($head)"
+else
+    bad "ATYP 04: cabecera '$head', cuerpo: $(tail -c 40 "$tmp/v6.out" | tr -d '\0\r')"
+fi
+
+# ---------------------------------------------------------------- 3. cerrado
+# un puerto cerrado en ::1: se bindea uno efímero y se lo suelta
+closed=$(python3 -c 'import socket; s=socket.socket(socket.AF_INET6); s.bind(("::1",0)); print(s.getsockname()[1]); s.close()')
+got=$(printf "\x05\x01\x00\x05\x01\x00\x04${IPV6_LOOPBACK}$(port_bytes "$closed")" \
+      | nc -w 5 127.0.0.1 "$PORT" | hex)
+if [ "$got" = "05000505000100000000""0000" ]; then
+    ok "ATYP 04 a un puerto cerrado: REP 05 con BND 0.0.0.0:0"
+else
+    bad "ATYP 04 a un puerto cerrado: esperaba 0500 0505000100000000 0000, llegó '$got'"
+fi
+
+# ---------------------------------------------------------------- 4. SIGTERM
+proxy_alive || bad "el proxy murió durante las pruebas"
+kill -TERM "$proxy_pid"
+wait "$proxy_pid"; rc=$?
+proxy_pid=
+if [ $rc -eq 0 ]; then
+    ok "SIGTERM: exit code 0${MODE:+ ($MODE sin errores)}"
+else
+    bad "SIGTERM: exit code $rc"
+fi
+if [ "$MODE" = valgrind ]; then
+    grep -E "ERROR SUMMARY|definitely lost|indirectly lost|possibly lost|still reachable|All heap blocks" \
+        "$tmp/valgrind.log" | sed 's/^==[0-9]*== */     valgrind: /'
+    [ $rc -ne 0 ] && cat "$tmp/valgrind.log"
+fi
+if [ -s "$tmp/proxy.err" ]; then
+    echo "--- stderr del proxy:"
+    cat "$tmp/proxy.err"
+fi
+
+[ $fail -eq 0 ] && echo "== etapa2: todo ok" || echo "== etapa2: HUBO FALLAS"
+exit $fail

@@ -78,7 +78,7 @@ https://claude.ai/artifact/QMrypgpZewyf7eTvTvWphU
 ├── test/
 │   ├── unit/             *_test.c (libcheck: admin, admin_parser, auth, buffer, config, hello, netutils,
 │   │                     parser, parser_utils, request, selector, stm, users), tests.h (helpers cátedra)
-│   └── e2e/              smoke.sh, etapa1.sh, etapa3.sh, etapa5.sh; stress [etapa 6]
+│   └── e2e/              smoke.sh, etapa1.sh, etapa2.sh, etapa3.sh, etapa5.sh; stress [etapa 6]
 ├── docs/
 │   ├── protocolo-admin.txt   especificación del protocolo de admin (estilo RFC, versión 1)
 │   ├── informe.pdf                                                     [pendiente, etapa 7]
@@ -112,6 +112,7 @@ ulimit -n 4096
 ./bin/client -P 8080 -a admin:secreto set buffer_size 8192
 test/e2e/smoke.sh bin/socks5d 1080 [valgrind]   # humo: hello 05 01 00 → 05 00, 05 01 02 → 05 FF, SIGTERM → 0
 test/e2e/etapa1.sh bin/socks5d 1080 [valgrind]  # proxy contra origin local: 200 MB + RSS, REP 05/07/08, de a un byte, concurrencia
+test/e2e/etapa2.sh bin/socks5d 1080 [valgrind]  # destinos IPv6 (origin en ::1): curl, ATYP 04 con BND ::1, REP 05
 test/e2e/etapa3.sh bin/socks5d 1080 [valgrind]  # auth RFC 1929 con -u juan:1234: hello exige 02, 01 00/01 01, curl user:pass@, usuarios en caliente
 test/e2e/etapa5.sh bin/socks5d 1080 [valgrind]  # admin en :8080 (puerto + 7000): AUTH, códigos, CONFIG/SET, pipelining, cliente
 
@@ -126,11 +127,11 @@ valgrind --leak-check=full --show-leak-kinds=all ./bin/socks5d
 
 Entorno de referencia: VM Ubuntu 26.04 LTS, **aarch64**, gcc 15.2.0, GNU Make 4.4.1, valgrind 3.26.0, check 0.15.2.
 Dependencias: `build-essential git valgrind check pkg-config curl netcat-openbsd iperf3 xxd python3`
-(`python3` solo para `test/e2e/etapa1.sh`, `test/e2e/etapa3.sh` y `test/e2e/etapa5.sh`: origin HTTP local y clientes de prueba).
+(`python3` solo para `test/e2e/etapa1.sh`, `test/e2e/etapa2.sh`, `test/e2e/etapa3.sh` y `test/e2e/etapa5.sh`: origin HTTP local y clientes de prueba).
 El desarrollo se hace por SSH remoto sobre la VM; macOS no es target (faltan `MSG_NOSIGNAL`, etc.).
 
 - `make test` necesita libcheck (`check` + `pkg-config`); sin eso el link falla.
-- Cada verificación (`make test`, `smoke.sh`, `etapa1.sh`, `etapa3.sh`, `etapa5.sh`) se corre en tres variantes: normal, bajo valgrind
+- Cada verificación (`make test`, `smoke.sh`, `etapa1.sh`, `etapa2.sh`, `etapa3.sh`, `etapa5.sh`) se corre en tres variantes: normal, bajo valgrind
   (0 errores, sin leaks) y con ASan/UBSan (`make clean && make debug && make test`). `make test` bajo valgrind:
   `valgrind --leak-check=full --error-exitcode=1 bin/test/foo_test` por suite (valgrind sigue los `fork` de libcheck).
 - `make debug` requiere `make clean` antes: los `.o` de `make` no llevan ASan/UBSan y se mezclarían
@@ -461,6 +462,9 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   de connect, escucha IPv6.
   - [x] Paso 1: aviso de DNS a la conexión equivocada (§7). `selector_notify_block` lleva `data`; 3 checks
     nuevos en `selector_test.c` (10 en total).
+  - [x] Paso 2: destinos IPv6 directos (ATYP 04) en `request_process`; si `socket()` falla (p. ej. host sin
+    IPv6) el REP sale de `errno_to_rep`. `test/e2e/etapa2.sh` (4 casos por ahora: curl a `[::1]`, ATYP 04 a
+    mano con BND `::1`, REP 05 a puerto cerrado, SIGTERM), que falla con el código anterior.
   - Diseño de RESOLV acordado: el thread recibe un `struct resolv_job` propio (nombre, puerto, resultado,
     error) y no toca el `struct socks5`; la conexión retiene una referencia (`references++`) mientras corre
     el thread; si el plazo vence en RESOLV, el sweep marca la conexión como cancelada (no la cierra) y se
@@ -517,13 +521,13 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   `etapa-3-auth`, 2026-12-05). Las Etapas 2 y 4 las hacen otros integrantes en paralelo.
 - Regla: el `AGENTS.md` de `main` refleja siempre el estado completo del proyecto, incluido el trabajo que
   todavía está en otras ramas. Cada vez que se actualiza en una rama, llevar el mismo archivo a `main`.
-- Qué funciona: proxy SOCKS5 sin autenticación hacia destinos IPv4 (probado con HTTP, HTTPS y keep-alive;
+- Qué funciona: proxy SOCKS5 sin autenticación hacia destinos IPv4 e IPv6 literales (probado con HTTP, HTTPS y keep-alive;
   sirve para cualquier TCP), conexiones persistentes, backpressure, errores REP 05/07/08, cierre con FIN tras
   un reply de error, plazos por conexión, protocolo de admin en `127.0.0.1:8080` (`-L`, `-P`, `-a`),
   `CONFIG`/`SET` de `buffer_size` y `linger_timeout` en caliente, cliente `bin/client`, autenticación
   usuario/contraseña (RFC 1929) exigida cuando hay `-u`, usuarios en caliente por el admin (`USERS`, `ADDUSER`,
   `DELUSER`, `PASSWD`).
-- Qué no: FQDN e IPv6 (REP 08), timeout de connect y de inactividad (solo hay plazo tras un error), log,
+- Qué no: FQDN (REP 08), timeout de connect y de inactividad (solo hay plazo tras un error), log,
   métricas (y por eso `STATS` responde 503), informe.
 - Verificado en las dos arquitecturas (x86_64 y VM aarch64) al cierre de la Etapa 3; repetir al cerrar cada
   etapa (ver §7).

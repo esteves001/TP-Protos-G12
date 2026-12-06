@@ -797,6 +797,8 @@ request_connect(struct selector_key *key) {
 
     const int fd = socket(s->origin_addr.ss_family, SOCK_STREAM, IPPROTO_TCP);
     if(fd == -1) {
+        // p. ej. EAFNOSUPPORT: destino IPv6 en un host sin IPv6
+        rep = errno_to_rep(errno);
         goto fail;
     }
     if(selector_fd_set_nio(fd) == -1) {
@@ -856,9 +858,14 @@ request_process(struct selector_key *key, const enum request_state st) {
             s->origin_addr_len = sizeof(d->request.dest_addr.ipv4);
             return request_connect(key);
         case SOCKS5_ATYP_IPV6:
+            // el parser ya dejó familia, dirección y puerto; flowinfo y
+            // scope_id en 0 (request_parser_init limpia el request)
+            memcpy(&s->origin_addr, &d->request.dest_addr.ipv6, sizeof(d->request.dest_addr.ipv6));
+            s->origin_addr_len = sizeof(d->request.dest_addr.ipv6);
+            return request_connect(key);
         case SOCKS5_ATYP_DOMAINNAME:
-            // TODO(etapa-2): IPv6 directo y FQDN con getaddrinfo en un
-            // pthread (estado RESOLV). Por ahora: tipo no soportado.
+            // TODO(etapa-2): FQDN con getaddrinfo en un pthread (estado
+            // RESOLV). Por ahora: tipo no soportado.
         default:
             return request_reply_error(key, SOCKS5_REP_ATYP_NOT_SUPPORTED);
     }

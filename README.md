@@ -20,7 +20,7 @@ Flags: `-std=c11 -pedantic -Wall -Wextra -D_POSIX_C_SOURCE=200809L`. Compila sin
 Las dependencias entre `.c` y headers se generan solas (`-MMD -MP`).
 
 Dependencias (Ubuntu): `build-essential git valgrind check pkg-config curl netcat-openbsd iperf3 xxd python3`
-(`python3` solo lo usan `test/e2e/etapa1.sh`, `test/e2e/etapa3.sh` y `test/e2e/etapa5.sh`).
+(`python3` solo lo usan `test/e2e/etapa1.sh`, `test/e2e/etapa2.sh`, `test/e2e/etapa3.sh` y `test/e2e/etapa5.sh`).
 Target: Linux. macOS no es target.
 
 ## Verificar
@@ -31,6 +31,7 @@ make test                                   # tests unitarios (admin, admin_pars
 test/e2e/smoke.sh bin/socks5d 1080              # humo: hello 05 01 00 → 05 00; 05 01 02 → 05 FF; SIGTERM → exit 0
 test/e2e/smoke.sh bin/socks5d 1080 "valgrind --leak-check=full --error-exitcode=1"
 test/e2e/etapa1.sh bin/socks5d 1080 [valgrind]  # proxy contra un origin local (python3 -m http.server)
+test/e2e/etapa2.sh bin/socks5d 1080 [valgrind]  # destinos IPv6 (origin en ::1); necesita loopback IPv6
 test/e2e/etapa3.sh bin/socks5d 1080 [valgrind]  # autenticación usuario/contraseña (-u juan:1234) y usuarios en caliente
 test/e2e/etapa5.sh bin/socks5d 1080 [valgrind]  # protocolo de admin en :8080 (puerto + 7000) y bin/client
 make clean && make debug && make test       # tests unitarios con ASan/UBSan; después los scripts de nuevo
@@ -92,7 +93,7 @@ curl --socks5 127.0.0.1:1080 http://1.1.1.1                           # IP direc
 | Headers, con las mismas carpetas que `src/` | `include/<subsistema>/` |
 | Cliente del protocolo de admin | `client/` |
 | Tests libcheck | `test/unit/` |
-| Pruebas de punta a punta (`smoke.sh`, `etapa1.sh`, `etapa3.sh`, `etapa5.sh`) | `test/e2e/` |
+| Pruebas de punta a punta (`smoke.sh`, `etapa1.sh`, `etapa2.sh`, `etapa3.sh`, `etapa5.sh`) | `test/e2e/` |
 | Cambios hechos al esqueleto de la cátedra | `docs/cambios-esqueleto.md` |
 | Especificación protocolo de admin | `docs/protocolo-admin.txt` |
 | Informe | `docs/informe.pdf` |
