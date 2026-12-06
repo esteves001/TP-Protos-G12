@@ -155,12 +155,15 @@ make clean && make                                   # 1
 make test                                            # 2
 test/e2e/smoke.sh  bin/socks5d 1080                      # 3
 test/e2e/etapa1.sh bin/socks5d 1080                      # 4  (~30 s, baja 200 MB)
+test/e2e/etapa2.sh bin/socks5d 1080                      # 4b (~20 s; en la VM ~30 s: `.invalid` tarda 10 s)
 test/e2e/etapa3.sh bin/socks5d 1080                      # 5  (~10 s, el caso 18 espera 5 s a propósito)
 test/e2e/etapa5.sh bin/socks5d 1080                      # 6
 test/e2e/etapa3.sh bin/socks5d 1080 valgrind             # 7  (2-3× más lento)
 test/e2e/etapa5.sh bin/socks5d 1080 valgrind             # 8
+test/e2e/etapa2.sh bin/socks5d 1080 valgrind             # 8b (levanta 3 proxies bajo valgrind)
 for t in bin/test/*_test; do valgrind -q --leak-check=full --error-exitcode=1 $t | tail -1; done   # 9
 make clean && make debug && make test                # 10 ASan/UBSan
+test/e2e/etapa2.sh bin/socks5d 1080                      # 10b bajo ASan/UBSan
 test/e2e/etapa3.sh bin/socks5d 1080                      # 11 bajo ASan/UBSan
 test/e2e/etapa5.sh bin/socks5d 1080                      # 12 bajo ASan/UBSan
 make clean
@@ -171,12 +174,13 @@ Salida esperada:
 | # | Qué mirar | Esperado |
 |---|---|---|
 | 1, 10 | líneas con `warning:` o `error:` | ninguna |
-| 2, 10 | una línea `100%: Checks: N, Failures: 0, Errors: 0` por suite | 13 suites: admin_parser 23, admin 34, auth 22, buffer 1, config 18, hello 7, netutils 2, parser 1, parser_utils 1, request 22, selector 7, stm 1, users 34 |
+| 2, 10 | una línea `100%: Checks: N, Failures: 0, Errors: 0` por suite | 15 suites: admin_parser 23, admin 34, auth 22, buffer 1, config 20, hello 7, netutils 2, parser 1, parser_utils 1, passive 4, request 27, resolv 6, selector 10, stm 1, users 34 |
 | 3 | líneas `ok` / `FAIL` | 5 `ok`, 0 `FAIL`; `SIGTERM: exit code 0` |
 | 4 | última línea | `== etapa1: todo ok` (16 `ok`; el caso `http://1.1.1.1` se salta sin internet) |
+| 4b, 10b | última línea | `== etapa2: todo ok` (19 `ok`; necesita loopback IPv6). Los casos 8 y 13 dicen si ejercitan la iteración (solo si `localhost` resuelve primero a `::1`) |
 | 5, 11 | última línea | `== etapa3: todo ok` (21 `ok`) |
 | 6, 12 | última línea | `== etapa5: todo ok` (26 `ok`) |
-| 7, 8 | antes del `todo ok` | `valgrind: All heap blocks were freed -- no leaks are possible` y `valgrind: ERROR SUMMARY: 0 errors from 0 contexts` |
+| 7, 8, 8b | antes del `todo ok` | `valgrind: All heap blocks were freed -- no leaks are possible` y `valgrind: ERROR SUMMARY: 0 errors from 0 contexts` |
 | 9 | una línea por suite | `100%: ...` sin ninguna línea `==PID==` de valgrind en medio |
 | 11, 12 | sección `--- stderr del proxy:` al final | ausente o vacía. `AddressSanitizer`, `LeakSanitizer` o `runtime error:` = falla |
 
@@ -273,6 +277,23 @@ El selector interrumpe su `pselect` por señal y llama `handle_block` → `on_bl
   estado sin `on_block_ready`.
 - El FQDN pedido sigue en `s->client.request.request.dest_addr.fqdn` hasta `copy_start` (la unión
   `client` se pisa en COPY): el log de acceso (etapa 4) tiene que leerlo antes, p. ej. al mandar el reply.
+- **Apagado (decisión de la Etapa 2): se espera a los threads, con tope de 5 s.** Un job abandonado (venció
+  `connect_timeout` o se cerró la conexión) deja su thread en `getaddrinfo` hasta que el DNS conteste. Si el
+  proceso terminaba en ese momento, el thread moría a mitad de la consulta y valgrind marcaba su TLS como
+  "possibly lost" (pasaba en la VM, donde `no-existe.invalid` tarda ~10 s: `etapa2.sh ... valgrind` fallaba
+  1 de cada 2). Ahora `resolv.c` cuenta los threads vivos (`live`, bajo el mutex) y `main.c`, después de
+  `selector_destroy`, llama `resolv_shutdown(RESOLV_SHUTDOWN_SECONDS)` (5 s, `pthread_cond_timedwait` con
+  `CLOCK_MONOTONIC`). Si vence el tope sale igual y lo avisa por stderr.
+  - Por qué no cancelarlos (`pthread_cancel`): no garantiza que glibc libere lo que tenía alocado dentro de
+    `getaddrinfo` (el aviso de valgrind podría seguir), obliga a threads joinables con una lista, y una
+    cancelación en el lugar equivocado deja el mutex tomado o el job sin liberar. `pthread_kill` con una
+    señal mortal mata el proceso entero. La única ventaja (SIGTERM inmediato) no compensa.
+  - Por qué con tope: un DNS que no contesta no debe impedir apagar el servidor. Peor caso: el SIGTERM tarda
+    5 s más.
+  - Ventana conocida: el thread descuenta justo antes de retornar, así que el proceso puede terminar
+    mientras ese thread hace sus últimas instrucciones de salida. Cerrarla del todo exigiría threads
+    joinables y `pthread_join`. En la VM: 6 corridas de `etapa2.sh ... valgrind` limpias con el arreglo, 1
+    de 2 con falla sin él (2026-12-06).
 
 ### Mapeo errno → REP (request.c)
 
@@ -492,8 +513,13 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   - Pendientes que pasan a otras etapas: timeout de connect (etapa 2, con el mecanismo de plazos);
     timeouts de inactividad en HELLO/REQUEST/COPY (etapa 6); `SOCKS5_BUFFER_SIZE` y `SOCKS5_LINGER_SECONDS`
     desde la configuración (hecho en la etapa 5).
-- [ ] Etapa 2 (en curso, rama `etapa-2`): IPv6, FQDN con thread, iteración de addrinfo, errno → REP, timeout
-  de connect, escucha IPv6.
+- [x] Etapa 2 (cerrada 2026-12-06, rama `etapa-2`, sin mergear): IPv6, FQDN con thread, iteración de
+  addrinfo, errno → REP, timeout de connect, escucha IPv6.
+  - Verificado el 2026-12-06 con la secuencia completa de §4 (incluidos 4b, 8b y 10b y `etapa1.sh` bajo
+    valgrind), 17 pasos ok en las dos arquitecturas: VM aarch64 (Ubuntu 26.04, gcc 15.2.0, valgrind 3.26.0,
+    `ulimit -n` 1024, puerto 2080) y x86_64 (contenedor Ubuntu 25.04 emulado en la Mac, gcc 14.2.0,
+    valgrind 3.24.0). 15 suites al 100 % (también bajo valgrind y ASan/UBSan), smoke 5, etapa1 16,
+    etapa2 19, etapa3 21 y etapa5 26 `ok`; valgrind 0 errores; ASan/UBSan sin reportes.
   - [x] Paso 1: aviso de DNS a la conexión equivocada (§7). `selector_notify_block` lleva `data`; 3 checks
     nuevos en `selector_test.c` (10 en total).
   - [x] Paso 2: destinos IPv6 directos (ATYP 04) en `request_process`; si `socket()` falla (p. ej. host sin
@@ -530,6 +556,9 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
     literal; sin `-l` escucha en `0.0.0.0` y `::` (si el host no tiene IPv6, avisa por stderr y sigue con
     IPv4). `passive_test` (4 checks) y `etapa2.sh` 19 casos (proxy con `-l ::1`, proxy sin `-l` por IPv4 e
     IPv6, cada uno termina con 0).
+  - [x] Apagado con resoluciones en curso: `resolv_shutdown` con tope de 5 s (decisión documentada en §5,
+    "DNS en thread"). Salió de la verificación en la VM: `etapa2.sh ... valgrind` fallaba con "possibly
+    lost" porque un thread seguía en `getaddrinfo` al apagar. `resolv_test` pasa a 6 checks.
 - [x] Etapa 3 (cerrada 2026-12-05, rama `etapa-3-auth` → `main`): users + auth
   RFC 1929. Hito `curl --socks5 juan:1234@127.0.0.1:1080 ...` ok; `--socks5-hostname` queda para la etapa 2 (FQDN).
   - `users.{c,h}` (tabla de 64, contrato `admin_ops`), `auth.{c,h}` (parser + marshall, patrón `hello`),
@@ -576,13 +605,15 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
 - [ ] Etapa 7: informe (11 secciones en orden), README, script de demo.
 - [ ] 2.ª entrega: sniffer de credenciales POP3 (requisito 9 de la consigna), probablemente apagable con `-N`.
 
-### Estado actual (2026-12-05)
+### Estado actual (2026-12-06)
 
 - Ramas: `main` tiene las Etapas 1, 5 y 3 completas (merges de `etapa-1-proxy`, `etapa-5-admin` y
-  `etapa-3-auth`, 2026-12-05). Las Etapas 2 y 4 las hacen otros integrantes en paralelo.
+  `etapa-3-auth`, 2026-12-05). La Etapa 2 está cerrada en la rama `etapa-2` (2026-12-06), sin mergear. La
+  Etapa 4 la hace otro integrante en paralelo.
 - Regla: el `AGENTS.md` de `main` refleja siempre el estado completo del proyecto, incluido el trabajo que
   todavía está en otras ramas. Cada vez que se actualiza en una rama, llevar el mismo archivo a `main`.
-- Qué funciona: proxy SOCKS5 sin autenticación hacia destinos IPv4 e IPv6 literales (probado con HTTP, HTTPS y keep-alive;
+- Qué funciona: proxy SOCKS5 hacia destinos IPv4, IPv6 y FQDN (resolución en un thread, prueba todas las
+  direcciones, timeout de resolución y de connect, escucha en IPv4 e IPv6) (probado con HTTP, HTTPS y keep-alive;
   sirve para cualquier TCP), conexiones persistentes, backpressure, errores REP 05/07/08, cierre con FIN tras
   un reply de error, plazos por conexión, protocolo de admin en `127.0.0.1:8080` (`-L`, `-P`, `-a`),
   `CONFIG`/`SET` de `buffer_size`, `linger_timeout` y `connect_timeout` en caliente, cliente `bin/client`, autenticación
@@ -592,12 +623,13 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   métricas (y por eso `STATS` responde 503), informe.
 - Verificado en las dos arquitecturas (x86_64 y VM aarch64) al cierre de la Etapa 3; repetir al cerrar cada
   etapa (ver §7).
-- Siguiente: Etapa 2, en una rama `etapa-2` desde `main`. Primero el fix del aviso de DNS (§7),
-  después IPv6 en CONNECTING, RESOLV con thread, iteración de `addrinfo`, errno → REP completo, timeout de
-  connect con el mecanismo de plazos y `-l` con IPv6 en `main.c`.
+- Siguiente: mergear `etapa-2` a `main` (y llevar este archivo a `main`); Etapa 4 (log + métricas) y
+  Etapa 6 (timeouts de inactividad, stress).
 - Decisiones abiertas del grupo: `python3` como dependencia de test (§2.4, lo usan `test/e2e/etapa1.sh` y
   `test/e2e/etapa5.sh`); `select` vs `poll` (§7). Decidido en la Etapa 3: con usuarios cargados se exige `0x02`.
   Decidido: el protocolo de admin es texto por líneas (estilo POP3), ver `docs/protocolo-admin.txt`.
+  Decidido en la Etapa 2: al apagar se espera hasta 5 s a los threads de resolución en vez de cancelarlos
+  (§5, "DNS en thread"). Abierto: supresión de valgrind para el falso positivo de `pselect6` (§7).
 
 ## 10. Referencias
 
