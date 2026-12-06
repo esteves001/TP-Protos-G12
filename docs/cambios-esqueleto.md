@@ -243,6 +243,41 @@ código de la cátedra:
   o próxima dirección / REP 06. Sin esto un destino que no contesta el SYN
   dejaba la conexión colgada lo que tarde el kernel (~2 min en Linux).
 
+## Etapa 4 (registro de acceso y métricas)
+
+Módulos nuevos `metrics.{h,c}` y `log.{h,c}` (en `server/`). Cambios sobre
+código de la cátedra:
+
+### socks5nio.c
+
+- `request_reply(selector, s, rep, bnd)`: antes recibía `client_fd`, `wb` y
+  `*status` sueltos; ahora recibe el `struct socks5` y ahí mismo escribe la
+  línea del registro de acceso (`log_access`) y cuenta el request
+  (`metrics_request_replied`). Es el único punto por el que pasa todo REP,
+  desde client_fd (errores del request, RESOLV) o desde origin_fd
+  (CONNECTING), y el último momento en que `client.request` (con el FQDN tal
+  como lo pidió el cliente) está entero: COPY pisa la unión.
+- `struct connecting` eliminado (y con él `orig.conn`): solo guardaba
+  punteros a campos del `struct socks5` para `request_reply`; `connecting_write`
+  usa `s` directamente.
+- `socks5_new` / `socks5_destroy`: `metrics_connection_opened` al crear la
+  conexión y `metrics_connection_closed` al soltar la última referencia (así
+  historic y current quedan balanceados también si `socksv5_passive_accept`
+  falla después de crear el estado).
+- `copy_write`: cuenta los bytes que `send` aceptó, por sentido
+  (`metrics_bytes_*`). Se cuentan al enviar, no al leer: lo que queda en el
+  buffer al cerrar nunca viajó.
+- `auth_process`: `metrics_auth_failed` ante STATUS 01.
+
+### main.c
+
+- `setvbuf(stdout, NULL, _IOLBF, 0)` al arrancar: el registro de acceso sale
+  por stdout y con un pipe o un archivo stdio lo dejaría en su buffer hasta
+  llenarlo (4-8 KB: decenas de líneas que no se verían hasta mucho después o
+  hasta el cierre). En modo línea cada registro sale entero y en el acto.
+- `metrics_init()` y `.metric_at = metrics_at` en `admin_ops`: `STATS` deja
+  de responder 503.
+
 ## Warnings corregidos (gcc 14.2, `-std=c11 -pedantic -Wall -Wextra`)
 
 Con `-D_GNU_SOURCE` fuera de `CFLAGS` (solo `-D_POSIX_C_SOURCE=200809L`)
