@@ -322,7 +322,8 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
   los estados quedó como `TODO(etapa-1)`. Además `hello_process` no enviaba el `05 FF` antes de cerrar,
   `d->method` quedaba sin inicializar y `main.c` salía con código 1 en la terminación normal. Todo documentado
   en `docs/cambios-esqueleto.md`.
-- Siguen pendientes: `-N` en `args.c`, la escucha IPv6, el aviso de DNS a la conexión equivocada y `EMFILE` en `accept`.
+- Siguen pendientes: `-N` en `args.c`, la escucha IPv6, el aviso de DNS a la conexión equivocada y `EMFILE` en `accept`
+  (también en `admin_passive_accept`, mismo arreglo).
 - La VM de referencia es aarch64, pero la cátedra probablemente corrija en **x86_64**. Antes de la entrega hay
   que correr `make test`, `test/smoke.sh` y `test/etapa1.sh` en las dos arquitecturas. La Etapa 1 se verificó
   en x86_64 (Ubuntu 22.04, gcc 11.4.0, valgrind 3.18.1); falta hacerlo en la VM aarch64.
@@ -373,7 +374,7 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   `item->data`, o descartar los jobs del fd al desregistrar.
 - [ ] Etapa 3: users + auth RFC 1929. Hito: `curl --socks5-hostname user:pass@...`.
 - [ ] Etapa 4: log de acceso + métricas.
-- [x] Etapa 5 (2026-12-05, rama `etapa-5-admin`, pusheada, **sin mergear**): protocolo de admin, servidor,
+- [x] Etapa 5 (cerrada 2026-12-05, rama `etapa-5-admin` → `main`): protocolo de admin, servidor,
   configuración en caliente y cliente.
   - `docs/protocolo-admin.txt` (versión 1), `config.{c,h}`, `admin_parser.{c,h}`, `admin.{c,h}`,
     `client/client.c`; cambios mínimos en `socks5nio.c` (buffers según `buffer_size`, plazo según
@@ -384,6 +385,12 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
     normal, y todo eso bajo valgrind (0 errores, sin leaks) y con ASan/UBSan. Falta aarch64.
   - Pendiente: cablear `admin_ops` en `main.c` cuando existan `users` (etapa 3) y `metrics` (etapa 4); hasta
     entonces `STATS`, `USERS`, `ADDUSER`, `DELUSER` y `PASSWD` responden 503.
+  - Pendiente: `smoke.sh` y `etapa1.sh` levantan el servidor sin `-P`, así que el admin queda en 8080 y si
+    ese puerto está ocupado el servidor no arranca (decidido: sin admin no arranca). Pasarles `-P`. Además
+    un comentario de `etapa1.sh` todavía nombra `SOCKS5_LINGER_SECONDS`.
+  - Sabido, sin test (escenario raro): después de `QUIT` o del tercer `AUTH` fallido, si el cliente mandó
+    más datos que quedaron sin leer, el `close` sale con RST y puede perderse la última respuesta. Arreglo:
+    cierre como CLOSING (`shutdown` + descartar hasta EOF con plazo).
 - [ ] Etapa 6: timeouts, decisión poll vs select, stress tests, valgrind limpio. Seguridad del admin (code
   review de la etapa 5): timeout de inactividad y límite de conexiones de admin (hoy una conexión sin `AUTH`
   ocupa un fd para siempre); validar `-a` en `args.c` (usuario y clave no vacíos, bytes 0x21–0x7E, ≤ 255);
@@ -395,19 +402,19 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
 
 ### Estado actual (2026-12-05)
 
-- Ramas: `main` tiene la Etapa 1 completa (merge de `etapa-1-proxy`, 2026-12-05). La Etapa 5 está en
-  `etapa-5-admin` (desde `main`, pusheada, falta mergear). Las Etapas 2, 3 y 4 las hacen otros integrantes en paralelo.
+- Ramas: `main` tiene las Etapas 1 y 5 completas (merges de `etapa-1-proxy` y `etapa-5-admin`, 2026-12-05).
+  Las Etapas 2, 3 y 4 las hacen otros integrantes en paralelo.
 - Regla: el `AGENTS.md` de `main` refleja siempre el estado completo del proyecto, incluido el trabajo que
   todavía está en otras ramas. Cada vez que se actualiza en una rama, llevar el mismo archivo a `main`.
 - Qué funciona: proxy SOCKS5 sin autenticación hacia destinos IPv4 (probado con HTTP, HTTPS y keep-alive;
   sirve para cualquier TCP), conexiones persistentes, backpressure, errores REP 05/07/08, cierre con FIN tras
-  un reply de error, plazos por conexión.
-- En `etapa-5-admin` además: protocolo de admin en `127.0.0.1:8080` (`-L`, `-P`, `-a`), `CONFIG`/`SET` de
-  `buffer_size` y `linger_timeout` en caliente, cliente `bin/client`.
+  un reply de error, plazos por conexión, protocolo de admin en `127.0.0.1:8080` (`-L`, `-P`, `-a`),
+  `CONFIG`/`SET` de `buffer_size` y `linger_timeout` en caliente, cliente `bin/client`.
 - Qué no: FQDN e IPv6 (REP 08), usuario/contraseña (`05 01 02` → `05 FF`), timeout de connect y de
   inactividad (solo hay plazo tras un error), log, métricas (y por eso `STATS` y los comandos de usuarios
   del admin responden 503), informe.
-- Pendiente antes de la entrega: correr los tests en la VM aarch64 (se decidió mergear sin hacerlo, ver §7).
+- Pendiente antes de la entrega: correr los tests en la VM aarch64 (se decidió mergear las Etapas 1 y 5 sin
+  hacerlo, ver §7).
 - Siguiente: Etapa 2, en una rama `etapa-2` desde `main`. Primero el fix del aviso de DNS (§7),
   después IPv6 en CONNECTING, RESOLV con thread, iteración de `addrinfo`, errno → REP completo, timeout de
   connect con el mecanismo de plazos y `-l` con IPv6 en `main.c`.
