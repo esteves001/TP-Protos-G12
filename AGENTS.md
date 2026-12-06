@@ -71,16 +71,17 @@ https://claude.ai/artifact/QMrypgpZewyf7eTvTvWphU
 │       ├── config.c      configuración en runtime (tabla de claves con rango)
 │       ├── users.c       tabla de usuarios mutable en runtime (64, contrato admin_ops)
 │       ├── passive.c     sockets pasivos (SOCKS y admin), IPv4/IPv6 literal, IPV6_V6ONLY
-│       ├── metrics.c     contadores                                    [pendiente, etapa 4]
-│       └── log.c         registro de acceso                            [pendiente, etapa 4]
+│       ├── metrics.c     contadores (contrato admin_ops: metric_at)
+│       └── log.c         registro de acceso (una línea por request, stdout)
 ├── include/              un .h por módulo, con las mismas carpetas que src/ (lib, socks5, admin,
 │                         server). socks5/socks5.h: constantes del protocolo (VER, métodos, CMD, ATYP, REP)
 ├── client/
 │   └── client.c          cliente del protocolo de admin (bin/client, I/O bloqueante)
 ├── test/
-│   ├── unit/             *_test.c (libcheck: admin, admin_parser, auth, buffer, config, hello, netutils,
-│   │                     parser, parser_utils, request, selector, stm, users), tests.h (helpers cátedra)
-│   └── e2e/              smoke.sh, etapa1.sh, etapa2.sh, etapa3.sh, etapa5.sh; stress [etapa 6]
+│   ├── unit/             *_test.c (libcheck: admin, admin_parser, auth, buffer, config, hello, log, metrics,
+│   │                     netutils, parser, parser_utils, passive, request, resolv, selector, stm, users),
+│   │                     tests.h (helpers cátedra)
+│   └── e2e/              smoke.sh, etapa1.sh, etapa2.sh, etapa3.sh, etapa4.sh, etapa5.sh; stress [etapa 6]
 ├── docs/
 │   ├── protocolo-admin.txt   especificación del protocolo de admin (estilo RFC, versión 1)
 │   ├── informe.pdf                                                     [pendiente, etapa 7]
@@ -116,6 +117,7 @@ test/e2e/smoke.sh bin/socks5d 1080 [valgrind]   # humo: hello 05 01 00 → 05 00
 test/e2e/etapa1.sh bin/socks5d 1080 [valgrind]  # proxy contra origin local: 200 MB + RSS, REP 05/07/08, de a un byte, concurrencia
 test/e2e/etapa2.sh bin/socks5d 1080 [valgrind]  # destinos IPv6 (origin en ::1): curl, ATYP 04 con BND ::1, REP 05
 test/e2e/etapa3.sh bin/socks5d 1080 [valgrind]  # auth RFC 1929 con -u juan:1234: hello exige 02, 01 00/01 01, curl user:pass@, usuarios en caliente
+test/e2e/etapa4.sh bin/socks5d 1080 [valgrind]  # registro de acceso en stdout (campos, FQDN, REP 5/7/8) y STATS (historic, current, bytes, auth_failures)
 test/e2e/etapa5.sh bin/socks5d 1080 [valgrind]  # admin en :8080 (puerto + 7000): AUTH, códigos, CONFIG/SET, pipelining, cliente
 
 # probar a mano
@@ -129,11 +131,12 @@ valgrind --leak-check=full --show-leak-kinds=all ./bin/socks5d
 
 Entorno de referencia: VM Ubuntu 26.04 LTS, **aarch64**, gcc 15.2.0, GNU Make 4.4.1, valgrind 3.26.0, check 0.15.2.
 Dependencias: `build-essential git valgrind check pkg-config curl netcat-openbsd iperf3 xxd python3`
-(`python3` solo para `test/e2e/etapa1.sh`, `test/e2e/etapa2.sh`, `test/e2e/etapa3.sh` y `test/e2e/etapa5.sh`: origin HTTP local y clientes de prueba).
+(`python3` solo para `test/e2e/etapa1.sh`, `test/e2e/etapa2.sh`, `test/e2e/etapa3.sh`, `test/e2e/etapa4.sh` y
+`test/e2e/etapa5.sh`: origin HTTP local y clientes de prueba).
 El desarrollo se hace por SSH remoto sobre la VM; macOS no es target (faltan `MSG_NOSIGNAL`, etc.).
 
 - `make test` necesita libcheck (`check` + `pkg-config`); sin eso el link falla.
-- Cada verificación (`make test`, `smoke.sh`, `etapa1.sh`, `etapa2.sh`, `etapa3.sh`, `etapa5.sh`) se corre en tres variantes: normal, bajo valgrind
+- Cada verificación (`make test`, `smoke.sh`, `etapa1.sh`, `etapa2.sh`, `etapa3.sh`, `etapa4.sh`, `etapa5.sh`) se corre en tres variantes: normal, bajo valgrind
   (0 errores, sin leaks) y con ASan/UBSan (`make clean && make debug && make test`). `make test` bajo valgrind:
   `valgrind --leak-check=full --error-exitcode=1 bin/test/foo_test` por suite (valgrind sigue los `fork` de libcheck).
 - `make debug` requiere `make clean` antes: los `.o` de `make` no llevan ASan/UBSan y se mezclarían
@@ -157,14 +160,17 @@ test/e2e/smoke.sh  bin/socks5d 1080                      # 3
 test/e2e/etapa1.sh bin/socks5d 1080                      # 4  (~30 s, baja 200 MB)
 test/e2e/etapa2.sh bin/socks5d 1080                      # 4b (~20 s; en la VM ~30 s: `.invalid` tarda 10 s)
 test/e2e/etapa3.sh bin/socks5d 1080                      # 5  (~10 s, el caso 18 espera 5 s a propósito)
+test/e2e/etapa4.sh bin/socks5d 1080                      # 5b (~10 s, el caso 12 mantiene 5 clientes 4 s)
 test/e2e/etapa5.sh bin/socks5d 1080                      # 6
 test/e2e/etapa3.sh bin/socks5d 1080 valgrind             # 7  (2-3× más lento)
+test/e2e/etapa4.sh bin/socks5d 1080 valgrind             # 7b
 test/e2e/etapa5.sh bin/socks5d 1080 valgrind             # 8
 test/e2e/etapa2.sh bin/socks5d 1080 valgrind             # 8b (levanta 3 proxies bajo valgrind)
 for t in bin/test/*_test; do valgrind -q --leak-check=full --error-exitcode=1 $t | tail -1; done   # 9
 make clean && make debug && make test                # 10 ASan/UBSan
 test/e2e/etapa2.sh bin/socks5d 1080                      # 10b bajo ASan/UBSan
 test/e2e/etapa3.sh bin/socks5d 1080                      # 11 bajo ASan/UBSan
+test/e2e/etapa4.sh bin/socks5d 1080                      # 11b bajo ASan/UBSan
 test/e2e/etapa5.sh bin/socks5d 1080                      # 12 bajo ASan/UBSan
 make clean
 ```
@@ -174,15 +180,16 @@ Salida esperada:
 | # | Qué mirar | Esperado |
 |---|---|---|
 | 1, 10 | líneas con `warning:` o `error:` | ninguna |
-| 2, 10 | una línea `100%: Checks: N, Failures: 0, Errors: 0` por suite | 15 suites: admin_parser 23, admin 34, auth 22, buffer 1, config 20, hello 7, netutils 2, parser 1, parser_utils 1, passive 4, request 27, resolv 6, selector 10, stm 1, users 34 |
+| 2, 10 | una línea `100%: Checks: N, Failures: 0, Errors: 0` por suite | 17 suites: admin_parser 23, admin 34, auth 22, buffer 1, config 20, hello 7, log 11, metrics 19, netutils 2, parser 1, parser_utils 1, passive 4, request 27, resolv 6, selector 10, stm 1, users 34 |
 | 3 | líneas `ok` / `FAIL` | 5 `ok`, 0 `FAIL`; `SIGTERM: exit code 0` |
 | 4 | última línea | `== etapa1: todo ok` (16 `ok`; el caso `http://1.1.1.1` se salta sin internet) |
 | 4b, 10b | última línea | `== etapa2: todo ok` (19 `ok`; necesita loopback IPv6). Los casos 8 y 13 dicen si ejercitan la iteración (solo si `localhost` resuelve primero a `::1`) |
 | 5, 11 | última línea | `== etapa3: todo ok` (21 `ok`) |
+| 5b, 11b | última línea | `== etapa4: todo ok` (20 `ok`; necesita `date -d`, GNU) |
 | 6, 12 | última línea | `== etapa5: todo ok` (26 `ok`) |
-| 7, 8, 8b | antes del `todo ok` | `valgrind: All heap blocks were freed -- no leaks are possible` y `valgrind: ERROR SUMMARY: 0 errors from 0 contexts` |
+| 7, 7b, 8, 8b | antes del `todo ok` | `valgrind: All heap blocks were freed -- no leaks are possible` y `valgrind: ERROR SUMMARY: 0 errors from 0 contexts` |
 | 9 | una línea por suite | `100%: ...` sin ninguna línea `==PID==` de valgrind en medio |
-| 11, 12 | sección `--- stderr del proxy:` al final | ausente o vacía. `AddressSanitizer`, `LeakSanitizer` o `runtime error:` = falla |
+| 11, 11b, 12 | sección `--- stderr del proxy:` al final | ausente o vacía. `AddressSanitizer`, `LeakSanitizer` o `runtime error:` = falla |
 
 Cómo clasificar una falla:
 
@@ -201,7 +208,7 @@ Cómo clasificar una falla:
   "arreglar" el test para que pase.
 
 Al terminar, reportar: arquitectura (`uname -m`), versiones (`gcc --version | head -1`, `valgrind --version`),
-`ulimit -n`, y por cada uno de los 12 pasos: ok / falla con la evidencia. Si todo pasó, actualizar en §9 la
+`ulimit -n`, y por cada uno de los pasos (12 numerados más los `b`): ok / falla con la evidencia. Si todo pasó, actualizar en §9 la
 línea "Verificado ..." de la etapa correspondiente con la arquitectura, la fecha y las versiones.
 
 ## 5. Arquitectura (lo que hay que tener en la cabeza para tocar cualquier cosa)
@@ -222,8 +229,9 @@ ejecuta `on_departure` del viejo y `on_arrival` del nuevo al saltar.
 
 - Compartido por `client_fd` y `origin_fd`: ambos se registran en el selector con el mismo puntero en `data`.
 - `references` cuenta cuántos fds lo referencian. `handle_close` → `socks5_destroy` libera solo con la última.
-- Uniones `client {hello, request, copy}` y `orig {conn, copy}`: los estados son excluyentes en el tiempo, así
-  que comparten memoria. Una alocación por conexión, con pool de reuso.
+- Uniones `client {hello, auth, request, copy}` y `orig {copy}`: los estados son excluyentes en el tiempo, así
+  que comparten memoria. Una alocación por conexión, con pool de reuso. (CONNECTING no tiene struct propio:
+  usa `client.request`, el reply va al mismo `wb`.)
 - `socksv5_done` desregistra y cierra los fds; `socks5_destroy` libera memoria. Son cosas distintas, no mezclar.
 
 ### Estados de una conexión SOCKS
@@ -276,7 +284,7 @@ El selector interrumpe su `pselect` por señal y llama `handle_block` → `on_bl
   `struct socks5` volvió del pool con el mismo fd). Sin ese guard, `stm_handler_block` aborta en un
   estado sin `on_block_ready`.
 - El FQDN pedido sigue en `s->client.request.request.dest_addr.fqdn` hasta `copy_start` (la unión
-  `client` se pisa en COPY): el log de acceso (etapa 4) tiene que leerlo antes, p. ej. al mandar el reply.
+  `client` se pisa en COPY): por eso el log de acceso se escribe en `request_reply`, al decidir el REP.
 - **Apagado (decisión de la Etapa 2): se espera a los threads, con tope de 5 s.** Un job abandonado (venció
   `connect_timeout` o se cerró la conexión) deja su thread en `getaddrinfo` hasta que el DNS conteste. Si el
   proceso terminaba en ese momento, el thread moría a mitad de la consulta y valgrind marcaba su TLS como
@@ -370,9 +378,8 @@ Especificación completa en `docs/protocolo-admin.txt`. Texto por líneas (CRLF 
   ```
 
   Resultados → códigos: `ADMIN_USER_EXISTS` 409, `ADMIN_USER_NOT_FOUND` 404, `ADMIN_USER_FULL` 507. Un puntero
-  en `NULL` responde 503. Hoy `main.c` los deja todos en `NULL`; las etapas 3 y 4 solo tienen que llenar la
-  estructura `admin_ops` de `main.c` con sus funciones. `STATS` debe incluir `historic_connections`,
-  `current_connections` y `bytes_transferred` (consigna §1.6).
+  en `NULL` responde 503. `main.c` los cablea con `users_*` (etapa 3) y `metrics_at` (etapa 4). `STATS` debe
+  incluir `historic_connections`, `current_connections` y `bytes_transferred` (consigna §1.6).
 
 ### Usuarios (users.c)
 
@@ -380,6 +387,34 @@ Tabla fija de `USERS_MAX` (64) entradas, compacta (borrar mueve la última al hu
 bytes en texto plano. `users_check(name, len, pass, len)` compara octetos con largo (RFC 1929 §2), no C strings; `users_add/del/passwd/at` tienen las firmas
 del contrato `admin_ops` y `main.c` las cablea. `users_count()` decide la política del hello. Los cambios
 aplican a conexiones nuevas; las ya autenticadas no vuelven a consultar la tabla.
+
+### Métricas (metrics.c) y registro de acceso (log.c)
+
+`metrics.c`: un arreglo de `unsigned long long` indexado por `enum metric`, con nombre por entrada;
+`metrics_at(i, &name, &value)` tiene la firma de `metric_at` en `admin_ops` y `main.c` la cablea (`STATS`).
+Para agregar una métrica: un valor en el enum, su nombre en `names[]` y la llamada que la incrementa.
+Contadores: `historic_connections`, `current_connections`, `max_concurrent_connections`,
+`bytes_transferred`, `bytes_client_to_origin`, `bytes_origin_to_client`, `requests_succeeded`,
+`requests_failed`, `auth_failures`. Dónde se incrementan en `socks5nio.c`:
+
+| Evento | Llamada | Dónde |
+|---|---|---|
+| conexión creada | `metrics_connection_opened` | `socks5_new` |
+| última referencia soltada | `metrics_connection_closed` | `socks5_destroy` |
+| bytes aceptados por `send` en COPY, por sentido | `metrics_bytes_*` | `copy_write` (no en `copy_read`: lo que queda en el buffer al cerrar no viajó) |
+| REP decidido | `metrics_request_replied(rep)` | `request_reply` |
+| STATUS 01 de RFC 1929 | `metrics_auth_failed` | `auth_process` |
+
+`log.c`: `log_access_format(buf, size, when, client, username, request, rep)` arma la línea (probada en
+`log_test.c`, con fecha fija) y `log_access(...)` la imprime en stdout con `time(NULL)`. Formato, campos
+separados por tab: `fecha ISO 8601 UTC`, `usuario` (`-` sin auth), `A` (tipo de registro: acceso; la 2.ª
+entrega agrega otro para POP3), `ip cliente`, `puerto cliente`, `destino tal como lo pidió` (FQDN o IP; `-`
+si ATYP desconocido), `puerto destino`, `REP` decimal. Bytes de control y espacios del usuario y del FQDN
+se cambian por `?` (vienen del cliente: un `\n` inventaría registros). Se escribe en `request_reply`, al
+decidir el REP (una línea por request respondido; conexiones que mueren antes del request no dejan línea).
+`main.c` pone stdout en modo línea (`setvbuf(_IOLBF)`) para que cada registro salga en el acto aunque
+stdout sea un pipe o archivo. Los mensajes de diagnóstico van a stderr (los de arranque `Listening on` /
+`Management on` todavía salen por stdout: sacarlos es un pendiente de la etapa 6).
 
 ### Estado compartido sin locks
 
@@ -577,9 +612,22 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
     `users_check(name, len, pass, len)` exige mismo largo y mismos octetos (`strlen` + `memcmp`); el parser
     expone `ulen`/`plen`. No era bypass (hacía falta la credencial correcta primero) pero sí incorrección
     protocolar. Regresión en `users_test`, `auth_test` y `etapa3.sh` (casos 6-7). Va al informe.
-  - Pendiente: `STATS` sigue en 503 hasta `metrics` (etapa 4); el log de acceso (etapa 4) ya tiene
-    `s->username` disponible.
-- [ ] Etapa 4: log de acceso + métricas.
+  - `STATS` y el log de acceso quedaron para la etapa 4 (hecho).
+- [x] Etapa 4 (rama `etapa-4-metricas-log`, 2026-12-06): registro de acceso + métricas.
+  - `metrics.{h,c}` (9 contadores, contrato `admin_ops`), `log.{h,c}` (formato en §5), hooks en
+    `socks5nio.c` (`request_reply` toma el `struct socks5` y ahí registra y cuenta; `struct connecting`
+    eliminado), `main.c` (`metrics_init`, `metric_at`, stdout en modo línea). Detalle en
+    `docs/cambios-esqueleto.md`.
+  - Tests: `metrics_test` (19), `log_test` (11), `test/e2e/etapa4.sh` (20 casos). `etapa5.sh` caso 17 pasa de
+    "STATS → 503" a "STATS lista las tres métricas de la consigna".
+  - Decisiones: se registra al enviar el reply, no al cerrar (el request está entero y una conexión larga
+    deja rastro enseguida); una línea por request respondido (hello `FF`, auth fallida o cliente que se va
+    antes del request no dejan línea: no hay destino que registrar; la auth fallida sí cuenta en
+    `auth_failures`); bytes contados al `send`, no al `recv`; fecha en UTC; campo `A` de tipo de registro
+    para convivir con el sniffer POP3 de la 2.ª entrega; control chars → `?`.
+  - Verificado: pendiente de correr la secuencia de §4 en la VM aarch64 (y x86_64).
+    Sin tests unitarios para los hooks en `socks5nio.c` (no hay harness de la stm): los cubre `etapa4.sh`.
+  - Pendiente (etapa 6): `Listening on` / `Management on` todavía van a stdout.
 - [x] Etapa 5 (cerrada 2026-12-05, rama `etapa-5-admin` → `main`): protocolo de admin, servidor,
   configuración en caliente y cliente.
   - `docs/protocolo-admin.txt` (versión 1), `config.{c,h}`, `admin_parser.{c,h}`, `admin.{c,h}`,
@@ -590,8 +638,7 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
     warnings, 11 suites de libcheck al 100 % (también con `CK_FORK=no`), `smoke.sh`, `etapa1.sh` y `etapa5.sh`
     normal, y todo eso bajo valgrind (0 errores, sin leaks) y con ASan/UBSan. En la VM aarch64 pasó junto con
     la Etapa 3 (2026-12-05).
-  - Pendiente: cablear `metric_at` en `main.c` cuando exista `metrics` (etapa 4); hasta entonces `STATS`
-    responde 503. Los comandos de usuarios quedaron cableados en la Etapa 3.
+  - `metric_at` cableado en la Etapa 4 (`STATS` responde). Los comandos de usuarios, en la Etapa 3.
   - `smoke.sh` y `etapa1.sh` levantaban el servidor sin `-P` (admin en 8080 fijo). Resuelto en la Etapa 3.
   - Sabido, sin test (escenario raro): después de `QUIT` o del tercer `AUTH` fallido, si el cliente mandó
     más datos que quedaron sin leer, el `close` sale con RST y puede perderse la última respuesta. Arreglo:
@@ -608,8 +655,8 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
 ### Estado actual (2026-12-06)
 
 - Ramas: `main` tiene las Etapas 1, 5, 3 y 2 completas (merges de `etapa-1-proxy`, `etapa-5-admin` y
-  `etapa-3-auth` el 2026-12-05, y de `etapa-2` el 2026-12-06). La Etapa 4 la hace otro integrante en
-  paralelo.
+  `etapa-3-auth` el 2026-12-05, y de `etapa-2` el 2026-12-06). La Etapa 4 está en `etapa-4-metricas-log`
+  (2026-12-06), a la espera de la verificación en la VM antes del merge.
 - Regla: el `AGENTS.md` de `main` refleja siempre el estado completo del proyecto, incluido el trabajo que
   todavía está en otras ramas. Cada vez que se actualiza en una rama, llevar el mismo archivo a `main`.
 - Qué funciona: proxy SOCKS5 hacia destinos IPv4, IPv6 y FQDN (resolución en un thread, prueba todas las
@@ -618,12 +665,11 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   un reply de error, plazos por conexión, protocolo de admin en `127.0.0.1:8080` (`-L`, `-P`, `-a`),
   `CONFIG`/`SET` de `buffer_size`, `linger_timeout` y `connect_timeout` en caliente, cliente `bin/client`, autenticación
   usuario/contraseña (RFC 1929) exigida cuando hay `-u`, usuarios en caliente por el admin (`USERS`, `ADDUSER`,
-  `DELUSER`, `PASSWD`).
-- Qué no: timeouts de inactividad (hay plazo tras un error y para resolver/conectar), log,
-  métricas (y por eso `STATS` responde 503), informe.
+  `DELUSER`, `PASSWD`), registro de acceso en stdout y métricas por `STATS` (rama `etapa-4-metricas-log`).
+- Qué no: timeouts de inactividad (hay plazo tras un error y para resolver/conectar), informe.
 - Verificado en las dos arquitecturas (x86_64 y VM aarch64) al cierre de la Etapa 3; repetir al cerrar cada
   etapa (ver §7).
-- Siguiente: Etapa 4 (log + métricas) y Etapa 6 (timeouts de inactividad, stress).
+- Siguiente: verificar y mergear la Etapa 4; Etapa 6 (timeouts de inactividad, stress).
 - Decisiones abiertas del grupo: `python3` como dependencia de test (§2.4, lo usan `test/e2e/etapa1.sh` y
   `test/e2e/etapa5.sh`); `select` vs `poll` (§7). Decidido en la Etapa 3: con usuarios cargados se exige `0x02`.
   Decidido: el protocolo de admin es texto por líneas (estilo POP3), ver `docs/protocolo-admin.txt`.
