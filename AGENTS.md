@@ -156,10 +156,10 @@ Salida esperada:
 | # | Qué mirar | Esperado |
 |---|---|---|
 | 1, 10 | líneas con `warning:` o `error:` | ninguna |
-| 2, 10 | una línea `100%: Checks: N, Failures: 0, Errors: 0` por suite | 13 suites: admin_parser 23, admin 34, auth 20, buffer 1, config 18, hello 7, netutils 2, parser 1, parser_utils 1, request 22, selector 7, stm 1, users 31 |
+| 2, 10 | una línea `100%: Checks: N, Failures: 0, Errors: 0` por suite | 13 suites: admin_parser 23, admin 34, auth 22, buffer 1, config 18, hello 7, netutils 2, parser 1, parser_utils 1, request 22, selector 7, stm 1, users 34 |
 | 3 | líneas `ok` / `FAIL` | 5 `ok`, 0 `FAIL`; `SIGTERM: exit code 0` |
 | 4 | última línea | `== etapa1: todo ok` (16 `ok`; el caso `http://1.1.1.1` se salta sin internet) |
-| 5, 11 | última línea | `== etapa3: todo ok` (19 `ok`) |
+| 5, 11 | última línea | `== etapa3: todo ok` (21 `ok`) |
 | 6, 12 | última línea | `== etapa5: todo ok` (26 `ok`) |
 | 7, 8 | antes del `todo ok` | `valgrind: All heap blocks were freed -- no leaks are possible` y `valgrind: ERROR SUMMARY: 0 errors from 0 contexts` |
 | 9 | una línea por suite | `100%: ...` sin ninguna línea `==PID==` de valgrind en medio |
@@ -316,7 +316,7 @@ Especificación completa en `docs/protocolo-admin.txt`. Texto por líneas (CRLF 
 ### Usuarios (users.c)
 
 Tabla fija de `USERS_MAX` (64) entradas, compacta (borrar mueve la última al hueco), nombre y clave de 1..255
-bytes en texto plano. `users_check` es la validación de RFC 1929; `users_add/del/passwd/at` tienen las firmas
+bytes en texto plano. `users_check(name, len, pass, len)` compara octetos con largo (RFC 1929 §2), no C strings; `users_add/del/passwd/at` tienen las firmas
 del contrato `admin_ops` y `main.c` las cablea. `users_count()` decide la política del hello. Los cambios
 aplican a conexiones nuevas; las ya autenticadas no vuelven a consultar la tabla.
 
@@ -442,15 +442,19 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   - `users.{c,h}` (tabla de 64, contrato `admin_ops`), `auth.{c,h}` (parser + marshall, patrón `hello`),
     estados AUTH_READ/AUTH_WRITE en `socks5nio.c`, política del hello (con usuarios se exige `02`), `username`
     en `struct socks5` para el log, `main.c` carga `-u` y cablea `admin_ops`, `args.c` valida `-u`/`-a` (1..255).
-  - Tests: `users_test` (31), `auth_test` (20), `test/etapa3.sh` (19 casos). `etapa5.sh` prueba `USERS`,
+  - Tests: `users_test` (34), `auth_test` (22), `test/etapa3.sh` (21 casos). `etapa5.sh` prueba `USERS`,
     `ADDUSER`, `DELUSER`, `PASSWD` con la tabla real. `smoke.sh` y `etapa1.sh` pasan `-P` (pendiente de la 5).
   - Verificado el 2026-12-05 en x86_64 (contenedor Ubuntu 25.04): `make` y `make debug` sin warnings, 13 suites
     al 100 % (también `CK_FORK=no`), `smoke.sh`, `etapa1.sh`, `etapa3.sh` y `etapa5.sh` normal, bajo valgrind
     (0 errores, sin leaks) y con ASan/UBSan. Falta aarch64.
   - Decisiones: con usuarios cargados se exige `02` (un cliente que solo ofrece `00` recibe `05 FF`); auth por
     conexión, sin estado entre conexiones; claves en texto plano en RAM (va al informe); `01 01` cierra vía
-    CLOSING; mensaje mal formado → ERROR sin reply. Byte `0x00` dentro de la clave se compara como C string:
-    nunca matchea una clave cargada, así que rechaza (documentar).
+    CLOSING; mensaje mal formado → ERROR sin reply.
+  - Bug encontrado en la VM (2026-12-05) y corregido: `users_check` comparaba con `strcmp`, así que
+    `juan\0xxx` / `1234` autenticaba como `juan` (RFC 1929 §2: UNAME y PASSWD son octetos con largo). Ahora
+    `users_check(name, len, pass, len)` exige mismo largo y mismos octetos (`strlen` + `memcmp`); el parser
+    expone `ulen`/`plen`. No era bypass (hacía falta la credencial correcta primero) pero sí incorrección
+    protocolar. Regresión en `users_test`, `auth_test` y `etapa3.sh` (casos 6-7). Va al informe.
   - Pendiente: `STATS` sigue en 503 hasta `metrics` (etapa 4); el log de acceso (etapa 4) ya tiene
     `s->username` disponible.
 - [ ] Etapa 4: log de acceso + métricas.

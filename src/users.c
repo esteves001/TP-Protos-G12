@@ -49,13 +49,26 @@ find(const char *name) {
     return -1;
 }
 
+/** true si los `len' octetos de `s' son exactamente el C string `str' */
+static bool
+octets_eq(const char *str, const uint8_t *s, const size_t len) {
+    return strlen(str) == len && 0 == memcmp(str, s, len);
+}
+
 bool
-users_check(const char *name, const char *pass) {
+users_check(const uint8_t *name, const size_t name_len,
+            const uint8_t *pass, const size_t pass_len) {
     if(NULL == name || NULL == pass) {
         return false;
     }
-    const int i = find(name);
-    return i >= 0 && 0 == strcmp(table[i].pass, pass);
+    // las entradas de la tabla son C strings sin 0x00 adentro: una
+    // credencial con 0x00 nunca puede matchear
+    for(size_t i = 0; i < count; i++) {
+        if(octets_eq(table[i].name, name, name_len)) {
+            return octets_eq(table[i].pass, pass, pass_len);
+        }
+    }
+    return false;
 }
 
 enum admin_user_result

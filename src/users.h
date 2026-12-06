@@ -36,11 +36,15 @@ void
 users_init(void);
 
 /**
- * true si existe un usuario `name' con clave `pass' (comparación exacta,
- * byte a byte). Es la validación de RFC 1929.
+ * true si existe un usuario cuyo nombre es exactamente los `name_len'
+ * octetos de `name' y cuya clave es exactamente los `pass_len' octetos de
+ * `pass'. Es la validación de RFC 1929 §2: UNAME y PASSWD son secuencias de
+ * octetos con largo explícito, no C strings, así que un 0x00 en el medio
+ * no corta la comparación (`juan\0xxx' no es `juan').
  */
 bool
-users_check(const char *name, const char *pass);
+users_check(const uint8_t *name, size_t name_len,
+            const uint8_t *pass, size_t pass_len);
 
 /** cantidad de usuarios cargados. Con 0 el hello no ofrece usuario/clave */
 size_t

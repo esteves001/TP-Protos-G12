@@ -19,20 +19,22 @@
 #   3. hello que ofrece 00 y 02 -> 05 02
 #   4. credenciales correctas -> 01 00
 #   5. clave incorrecta -> 01 01
-#   6. clave incorrecta -> el proxy cierra con FIN después del 01 01
-#   7. VER del subprotocolo = 05 -> el proxy cierra sin reply
-#   8. hello + auth + request + HTTP mandados de a un byte
-#   9. hello + auth + request + HTTP en una sola escritura (pipelining)
-#  10. curl --socks5 user:pass@ contra el origin local
-#  11. curl con clave incorrecta falla
-#  12. curl sin usuario falla
-#  13. NCONC curl simultáneos autenticados
-#  14. ADDUSER por el admin -> el usuario nuevo entra sin reiniciar
-#  15. DELUSER por el admin -> el usuario borrado deja de entrar
-#  16. PASSWD por el admin -> entra con la clave nueva
-#  17. PASSWD por el admin -> no entra con la clave vieja
-#  18. clientes que reciben 01 01 y no cierran: el proxy los suelta en <= 10 s
-#  19. SIGTERM -> el proxy termina con 0 (bajo valgrind: sin errores ni leaks)
+#   6. usuario correcto seguido de 0x00 y basura -> 01 01 (octetos, no strcmp)
+#   7. clave correcta seguida de 0x00 y basura -> 01 01
+#   8. clave incorrecta -> el proxy cierra con FIN después del 01 01
+#   9. VER del subprotocolo = 05 -> el proxy cierra sin reply
+#  10. hello + auth + request + HTTP mandados de a un byte
+#  11. hello + auth + request + HTTP en una sola escritura (pipelining)
+#  12. curl --socks5 user:pass@ contra el origin local
+#  13. curl con clave incorrecta falla
+#  14. curl sin usuario falla
+#  15. NCONC curl simultáneos autenticados
+#  16. ADDUSER por el admin -> el usuario nuevo entra sin reiniciar
+#  17. DELUSER por el admin -> el usuario borrado deja de entrar
+#  18. PASSWD por el admin -> entra con la clave nueva
+#  19. PASSWD por el admin -> no entra con la clave vieja
+#  20. clientes que reciben 01 01 y no cierran: el proxy los suelta en <= 10 s
+#  21. SIGTERM -> el proxy termina con 0 (bajo valgrind: sin errores ni leaks)
 set -u
 
 BIN=${1:-bin/socks5d}
@@ -150,7 +152,17 @@ got=$(socks "${HELLO}${AUTH_BAD}")
 [ "$got" = "05020101" ] && ok "clave incorrecta -> 01 01 ($got)" \
     || bad "clave incorrecta: esperaba 05020101, llegó '$got'"
 
-# ---------------------------------------------------------------- 6. cierra con FIN
+# ---------------------------------------------------------------- 6-7. 0x00 adentro
+# RFC 1929 §2: UNAME y PASSWD son octetos con largo. "juan\0xxx" (8) no es
+# "juan" (4). Regresión: con strcmp autenticaba.
+got=$(socks "${HELLO}"'\x01\x08juan\x00xxx\x041234')
+[ "$got" = "05020101" ] && ok "usuario correcto + 0x00 + basura -> 01 01 ($got)" \
+    || bad "usuario con 0x00 adentro: esperaba 05020101, llegó '$got'"
+got=$(socks "${HELLO}"'\x01\x04juan\x081234\x00yyy')
+[ "$got" = "05020101" ] && ok "clave correcta + 0x00 + basura -> 01 01 ($got)" \
+    || bad "clave con 0x00 adentro: esperaba 05020101, llegó '$got'"
+
+# ---------------------------------------------------------------- 8. cierra con FIN
 out=$(timeout 15 python3 -I - "$PORT" <<'EOF'
 import socket, sys
 c = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
@@ -169,12 +181,12 @@ EOF
 [ "$out" = "05020101 fin" ] && ok "clave incorrecta: el proxy cierra con FIN tras el 01 01" \
     || bad "clave incorrecta, cierre: '$out'"
 
-# ---------------------------------------------------------------- 7. VER 05
+# ---------------------------------------------------------------- 9. VER 05
 got=$(socks "${HELLO}"'\x05\x04juan\x041234')
 [ "$got" = "0502" ] && ok "VER del auth = 05 -> cierre sin reply ($got)" \
     || bad "VER del auth = 05: esperaba solo 0502, llegó '$got'"
 
-# ---------------------------------------------------------------- 8. de a uno
+# ---------------------------------------------------------------- 10. de a uno
 all_bytes="${HELLO}${AUTH_OK}\x05\x01\x00\x01\x7f\x00\x00\x01$(port_bytes "$ORIGIN_PORT")GET /index.txt HTTP/1.0\r\n\r\n"
 send_slow() {
     # un printf por byte, con pausa: cada recv del proxy trae uno solo.
@@ -193,7 +205,7 @@ else
     bad "de a un byte: cabecera '$head', cuerpo: $(tail -c 40 "$tmp/slow.out" | tr -d '\r')"
 fi
 
-# ---------------------------------------------------------------- 9. junto
+# ---------------------------------------------------------------- 11. junto
 printf "$all_bytes" | nc -N -w 10 127.0.0.1 "$PORT" > "$tmp/fast.out"
 head=$(head -c 14 "$tmp/fast.out" | hex)
 if [ "${head:0:16}" = "05020100""05000001" ] && grep -q "hola-mundo" "$tmp/fast.out"; then
@@ -202,24 +214,24 @@ else
     bad "en una sola escritura: cabecera '$head'"
 fi
 
-# ---------------------------------------------------------------- 10. curl ok
+# ---------------------------------------------------------------- 12. curl ok
 got=$(curl -sS -m 10 --socks5 "juan:1234@127.0.0.1:$PORT" "$ORIGIN/index.txt" 2>&1)
 [ "$got" = "hola-mundo" ] && ok "curl --socks5 juan:1234@ al origin local" \
     || bad "curl con credenciales: '$got'"
 
-# ---------------------------------------------------------------- 11. curl mal
+# ---------------------------------------------------------------- 13. curl mal
 curl -s -m 10 --socks5 "juan:9999@127.0.0.1:$PORT" "$ORIGIN/index.txt" >/dev/null 2>&1
 rc=$?
 [ $rc -ne 0 ] && ok "curl con clave incorrecta falla (rc=$rc)" \
     || bad "curl con clave incorrecta: no falló"
 
-# ---------------------------------------------------------------- 12. curl sin user
+# ---------------------------------------------------------------- 14. curl sin user
 curl -s -m 10 --socks5 "127.0.0.1:$PORT" "$ORIGIN/index.txt" >/dev/null 2>&1
 rc=$?
 [ $rc -ne 0 ] && ok "curl sin usuario falla (rc=$rc)" \
     || bad "curl sin usuario: no falló"
 
-# ---------------------------------------------------------------- 13. concurrencia
+# ---------------------------------------------------------------- 15. concurrencia
 for i in $(seq 1 "$NCONC"); do
     curl -s -m 20 --socks5 "juan:1234@127.0.0.1:$PORT" "$ORIGIN/index.txt" \
         > "$tmp/conc.$i" &
@@ -229,14 +241,14 @@ nok=$(cat "$tmp"/conc.* | grep -c "^hola-mundo$")
 [ "$nok" -eq "$NCONC" ] && ok "$NCONC curl simultáneos autenticados" \
     || bad "concurrencia: $nok de $NCONC respondieron bien"
 
-# ---------------------------------------------------------------- 14. ADDUSER
+# ---------------------------------------------------------------- 16. ADDUSER
 got=$(printf '%s\n' "$(admin "${ADMIN_AUTH}ADDUSER ana abcd\r\nQUIT\r\n")" | sed -n 3p)
 [ "$got" = "+OK" ] || bad "ADDUSER ana: '$got'"
 got=$(curl -sS -m 10 --socks5 "ana:abcd@127.0.0.1:$PORT" "$ORIGIN/index.txt" 2>&1)
 [ "$got" = "hola-mundo" ] && ok "ADDUSER por el admin: ana entra sin reiniciar" \
     || bad "ADDUSER por el admin, curl como ana: '$got'"
 
-# ---------------------------------------------------------------- 15. DELUSER
+# ---------------------------------------------------------------- 17. DELUSER
 got=$(printf '%s\n' "$(admin "${ADMIN_AUTH}DELUSER ana\r\nQUIT\r\n")" | sed -n 3p)
 [ "$got" = "+OK" ] || bad "DELUSER ana: '$got'"
 curl -s -m 10 --socks5 "ana:abcd@127.0.0.1:$PORT" "$ORIGIN/index.txt" >/dev/null 2>&1
@@ -244,7 +256,7 @@ rc=$?
 [ $rc -ne 0 ] && ok "DELUSER por el admin: ana deja de entrar (rc=$rc)" \
     || bad "DELUSER por el admin: ana sigue entrando"
 
-# ---------------------------------------------------------------- 16-17. PASSWD
+# ---------------------------------------------------------------- 18-19. PASSWD
 got=$(printf '%s\n' "$(admin "${ADMIN_AUTH}PASSWD juan 5678\r\nQUIT\r\n")" | sed -n 3p)
 [ "$got" = "+OK" ] || bad "PASSWD juan: '$got'"
 got=$(curl -sS -m 10 --socks5 "juan:5678@127.0.0.1:$PORT" "$ORIGIN/index.txt" 2>&1)
@@ -255,7 +267,7 @@ rc=$?
 [ $rc -ne 0 ] && ok "PASSWD por el admin: juan no entra con la clave vieja (rc=$rc)" \
     || bad "PASSWD, clave vieja: sigue entrando"
 
-# ---------------------------------------------------------------- 18. plazo tras 01 01
+# ---------------------------------------------------------------- 20. plazo tras 01 01
 # 10 clientes reciben 01 01 y se quedan quietos sin cerrar. El proxy tiene
 # que soltarlos por plazo (linger_timeout, 5 s por defecto, revisado cada 1 s).
 out=$(timeout 30 python3 -I - "$PORT" "$proxy_pid" <<'EOF'
@@ -285,7 +297,7 @@ else
     bad "plazo tras 01 01: '$out' (esperaba retenidos 0 <=10)"
 fi
 
-# ---------------------------------------------------------------- 19. SIGTERM
+# ---------------------------------------------------------------- 21. SIGTERM
 proxy_alive || bad "el proxy murió durante las pruebas"
 kill -TERM "$proxy_pid"
 wait "$proxy_pid"; rc=$?

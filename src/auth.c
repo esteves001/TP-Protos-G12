@@ -13,6 +13,8 @@ auth_parser_init(struct auth_parser *p) {
     p->state     = auth_version;
     p->remaining = 0;
     p->i         = 0;
+    p->ulen      = 0;
+    p->plen      = 0;
     p->uname[0]  = 0;
     p->passwd[0] = 0;
 }
@@ -32,6 +34,7 @@ auth_parser_feed(struct auth_parser *p, const uint8_t b) {
             if(0 == b) {
                 p->state = auth_error_empty_field;
             } else {
+                p->ulen      = b;
                 p->remaining = b;
                 p->i         = 0;
                 p->state     = auth_uname;
@@ -40,7 +43,7 @@ auth_parser_feed(struct auth_parser *p, const uint8_t b) {
 
         case auth_uname:
             // remaining <= 255 por construcción: nunca pasa de uname[254]
-            p->uname[p->i++] = (char) b;
+            p->uname[p->i++] = b;
             p->remaining--;
             if(0 == p->remaining) {
                 p->uname[p->i] = 0;
@@ -52,6 +55,7 @@ auth_parser_feed(struct auth_parser *p, const uint8_t b) {
             if(0 == b) {
                 p->state = auth_error_empty_field;
             } else {
+                p->plen      = b;
                 p->remaining = b;
                 p->i         = 0;
                 p->state     = auth_passwd;
@@ -59,7 +63,7 @@ auth_parser_feed(struct auth_parser *p, const uint8_t b) {
             break;
 
         case auth_passwd:
-            p->passwd[p->i++] = (char) b;
+            p->passwd[p->i++] = b;
             p->remaining--;
             if(0 == p->remaining) {
                 p->passwd[p->i] = 0;

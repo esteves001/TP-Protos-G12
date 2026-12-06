@@ -17,13 +17,20 @@ setup(void) {
     users_init();
 }
 
+/** users_check con C strings, para los casos sin 0x00 adentro */
+static bool
+check(const char *name, const char *pass) {
+    return users_check((const uint8_t *) name, strlen(name),
+                       (const uint8_t *) pass, strlen(pass));
+}
+
 START_TEST (test_users_empty_count) {
     ck_assert_uint_eq(0, users_count());
 }
 END_TEST
 
 START_TEST (test_users_empty_check_fails) {
-    ck_assert(!users_check("juan", "1234"));
+    ck_assert(!check("juan", "1234"));
 }
 END_TEST
 
@@ -40,31 +47,56 @@ END_TEST
 
 START_TEST (test_users_check_ok) {
     users_add("juan", "1234");
-    ck_assert(users_check("juan", "1234"));
+    ck_assert(check("juan", "1234"));
 }
 END_TEST
 
 START_TEST (test_users_check_wrong_pass) {
     users_add("juan", "1234");
-    ck_assert(!users_check("juan", "4321"));
+    ck_assert(!check("juan", "4321"));
 }
 END_TEST
 
 START_TEST (test_users_check_unknown_user) {
     users_add("juan", "1234");
-    ck_assert(!users_check("pepe", "1234"));
+    ck_assert(!check("pepe", "1234"));
 }
 END_TEST
 
 START_TEST (test_users_check_is_case_sensitive) {
     users_add("juan", "1234");
-    ck_assert(!users_check("Juan", "1234"));
+    ck_assert(!check("Juan", "1234"));
 }
 END_TEST
 
 START_TEST (test_users_check_pass_is_not_prefix) {
     users_add("juan", "1234");
-    ck_assert(!users_check("juan", "123"));
+    ck_assert(!check("juan", "123"));
+}
+END_TEST
+
+START_TEST (test_users_check_name_with_nul_suffix) {
+    // regresión: "juan\0xxx" (8 octetos) no es "juan". Con strcmp pasaba.
+    users_add("juan", "1234");
+    ck_assert(!users_check((const uint8_t *) "juan\0xxx", 8,
+                           (const uint8_t *) "1234", 4));
+}
+END_TEST
+
+START_TEST (test_users_check_pass_with_nul_suffix) {
+    // regresión: "1234\0yyy" (8 octetos) no es "1234". Con strcmp pasaba.
+    users_add("juan", "1234");
+    ck_assert(!users_check((const uint8_t *) "juan", 4,
+                           (const uint8_t *) "1234\0yyy", 8));
+}
+END_TEST
+
+START_TEST (test_users_check_octets_not_nul_terminated) {
+    // el largo manda: los octetos no tienen por qué terminar en '\0'
+    users_add("juan", "1234");
+    const uint8_t name[] = { 'j', 'u', 'a', 'n', 'X' };
+    const uint8_t pass[] = { '1', '2', '3', '4', 'Y' };
+    ck_assert(users_check(name, 4, pass, 4));
 }
 END_TEST
 
@@ -77,7 +109,7 @@ END_TEST
 START_TEST (test_users_add_duplicate_keeps_pass) {
     users_add("juan", "1234");
     users_add("juan", "otra");
-    ck_assert(users_check("juan", "1234"));
+    ck_assert(check("juan", "1234"));
 }
 END_TEST
 
@@ -96,7 +128,7 @@ START_TEST (test_users_add_max_length_field) {
     memset(name, 'a', USERS_FIELD_MAX);
     name[USERS_FIELD_MAX] = 0;
     ck_assert_int_eq(ADMIN_USER_OK, users_add(name, name));
-    ck_assert(users_check(name, name));
+    ck_assert(check(name, name));
 }
 END_TEST
 
@@ -138,7 +170,7 @@ END_TEST
 START_TEST (test_users_del_then_check_fails) {
     users_add("juan", "1234");
     users_del("juan");
-    ck_assert(!users_check("juan", "1234"));
+    ck_assert(!check("juan", "1234"));
 }
 END_TEST
 
@@ -155,8 +187,8 @@ START_TEST (test_users_del_keeps_others) {
     users_add("ana", "abcd");
     users_add("pepe", "zzzz");
     users_del("ana");               // del medio: la última pasa al hueco
-    ck_assert(users_check("juan", "1234"));
-    ck_assert(users_check("pepe", "zzzz"));
+    ck_assert(check("juan", "1234"));
+    ck_assert(check("pepe", "zzzz"));
 }
 END_TEST
 
@@ -186,8 +218,8 @@ END_TEST
 START_TEST (test_users_passwd_applies) {
     users_add("juan", "1234");
     users_passwd("juan", "5678");
-    ck_assert(users_check("juan", "5678"));
-    ck_assert(!users_check("juan", "1234"));
+    ck_assert(check("juan", "5678"));
+    ck_assert(!check("juan", "1234"));
 }
 END_TEST
 
@@ -199,7 +231,7 @@ END_TEST
 START_TEST (test_users_passwd_empty) {
     users_add("juan", "1234");
     ck_assert_int_eq(ADMIN_USER_FULL, users_passwd("juan", ""));
-    ck_assert(users_check("juan", "1234"));
+    ck_assert(check("juan", "1234"));
 }
 END_TEST
 
@@ -240,7 +272,7 @@ START_TEST (test_users_init_clears) {
     users_add("juan", "1234");
     users_init();
     ck_assert_uint_eq(0, users_count());
-    ck_assert(!users_check("juan", "1234"));
+    ck_assert(!check("juan", "1234"));
 }
 END_TEST
 
@@ -259,6 +291,9 @@ suite(void) {
     tcase_add_test(tc, test_users_check_unknown_user);
     tcase_add_test(tc, test_users_check_is_case_sensitive);
     tcase_add_test(tc, test_users_check_pass_is_not_prefix);
+    tcase_add_test(tc, test_users_check_name_with_nul_suffix);
+    tcase_add_test(tc, test_users_check_pass_with_nul_suffix);
+    tcase_add_test(tc, test_users_check_octets_not_nul_terminated);
     tcase_add_test(tc, test_users_add_duplicate);
     tcase_add_test(tc, test_users_add_duplicate_keeps_pass);
     tcase_add_test(tc, test_users_add_empty_name);

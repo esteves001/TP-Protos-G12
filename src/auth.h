@@ -60,9 +60,16 @@ enum auth_state {
 #define AUTH_FIELD_MAX 255
 
 struct auth_parser {
-    /** nombre y clave recibidos, terminados en '\0'. Válidos en auth_done */
-    char             uname[AUTH_FIELD_MAX + 1];
-    char             passwd[AUTH_FIELD_MAX + 1];
+    /**
+     * nombre y clave recibidos, con sus largos (ULEN y PLEN). Válidos en
+     * auth_done. Son secuencias de octetos: pueden contener 0x00, así que
+     * compararlos con strcmp sería incorrecto. Se agrega un '\0' al final
+     * solo por comodidad para imprimir.
+     */
+    uint8_t          uname[AUTH_FIELD_MAX + 1];
+    uint8_t          ulen;
+    uint8_t          passwd[AUTH_FIELD_MAX + 1];
+    uint8_t          plen;
 
     /******** zona privada ********/
     enum auth_state  state;

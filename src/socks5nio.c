@@ -640,10 +640,14 @@ auth_process(struct selector_key *key) {
     struct socks5 *s = ATTACHMENT(key);
     struct auth_st *d = &s->client.auth;
 
-    if(users_check(d->parser.uname, d->parser.passwd)) {
+    // comparación por octetos con largo (RFC 1929 §2): un 0x00 adentro de
+    // UNAME o PASSWD no corta nada y nunca matchea una entrada de la tabla
+    if(users_check(d->parser.uname,  d->parser.ulen,
+                   d->parser.passwd, d->parser.plen)) {
         d->status = SOCKS5_USERPASS_SUCCESS;
-        // uname ya está acotado a AUTH_FIELD_MAX y terminado en '\0'
-        strcpy(s->username, d->parser.uname);
+        // si matcheó, uname no tiene 0x00 adentro: es un C string válido
+        memcpy(s->username, d->parser.uname, d->parser.ulen);
+        s->username[d->parser.ulen] = 0;
     } else {
         d->status = SOCKS5_USERPASS_FAILURE;
     }

@@ -51,7 +51,7 @@ START_TEST (test_auth_valid_whole_uname) {
     struct auth_parser p;
     auth_parser_init(&p);
     auth_consume(&b, &p, NULL);
-    ck_assert_str_eq("juan", p.uname);
+    ck_assert_str_eq("juan", (const char *) p.uname);
 }
 END_TEST
 
@@ -61,7 +61,35 @@ START_TEST (test_auth_valid_whole_passwd) {
     struct auth_parser p;
     auth_parser_init(&p);
     auth_consume(&b, &p, NULL);
-    ck_assert_str_eq("1234", p.passwd);
+    ck_assert_str_eq("1234", (const char *) p.passwd);
+}
+END_TEST
+
+START_TEST (test_auth_valid_whole_lengths) {
+    uint8_t raw[32]; buffer b;
+    fill(&b, raw, N(raw), JUAN, N(JUAN));
+    struct auth_parser p;
+    auth_parser_init(&p);
+    auth_consume(&b, &p, NULL);
+    ck_assert_uint_eq(4, p.ulen);
+    ck_assert_uint_eq(4, p.plen);
+}
+END_TEST
+
+START_TEST (test_auth_nul_inside_uname_is_kept) {
+    // regresión: UNAME = "juan\0xxx" (ULEN 8). El parser guarda los 8
+    // octetos y el largo; quien compara no debe cortar en el 0x00.
+    const uint8_t data[] = {
+        0x01, 0x08, 'j', 'u', 'a', 'n', 0x00, 'x', 'x', 'x', 0x04, '1', '2', '3', '4',
+    };
+    uint8_t raw[32]; buffer b;
+    fill(&b, raw, N(raw), data, N(data));
+    struct auth_parser p;
+    auth_parser_init(&p);
+    ck_assert_uint_eq(auth_done, auth_consume(&b, &p, NULL));
+    ck_assert_uint_eq(8, p.ulen);
+    ck_assert_uint_eq(0,   p.uname[4]);
+    ck_assert_uint_eq('x', p.uname[7]);
 }
 END_TEST
 
@@ -122,8 +150,8 @@ START_TEST (test_auth_byte_by_byte_fields) {
     for(size_t i = 0; i < N(JUAN); i++) {
         auth_parser_feed(&p, JUAN[i]);
     }
-    ck_assert_str_eq("juan", p.uname);
-    ck_assert_str_eq("1234", p.passwd);
+    ck_assert_str_eq("juan", (const char *) p.uname);
+    ck_assert_str_eq("1234", (const char *) p.passwd);
 }
 END_TEST
 
@@ -139,8 +167,8 @@ START_TEST (test_auth_fragmented_two_recv) {
 
     fill(&b, raw, N(raw), JUAN + 4, N(JUAN) - 4);     // 'a' 'n' 04 "1234"
     ck_assert_uint_eq(auth_done, auth_consume(&b, &p, NULL));
-    ck_assert_str_eq("juan", p.uname);
-    ck_assert_str_eq("1234", p.passwd);
+    ck_assert_str_eq("juan", (const char *) p.uname);
+    ck_assert_str_eq("1234", (const char *) p.passwd);
 }
 END_TEST
 
@@ -204,8 +232,8 @@ START_TEST (test_auth_max_length_fields) {
         st = auth_parser_feed(&p, data[k]);
     }
     ck_assert_uint_eq(auth_done, st);
-    ck_assert_uint_eq(255, strlen(p.uname));
-    ck_assert_uint_eq(255, strlen(p.passwd));
+    ck_assert_uint_eq(255, strlen((const char *) p.uname));
+    ck_assert_uint_eq(255, strlen((const char *) p.passwd));
     ck_assert_int_eq('u', p.uname[254]);
     ck_assert_int_eq('p', p.passwd[254]);
 }
@@ -218,7 +246,7 @@ START_TEST (test_auth_done_ignores_more_bytes) {
         auth_parser_feed(&p, JUAN[i]);
     }
     ck_assert_uint_eq(auth_done, auth_parser_feed(&p, 0x05));
-    ck_assert_str_eq("juan", p.uname);
+    ck_assert_str_eq("juan", (const char *) p.uname);
 }
 END_TEST
 
@@ -273,6 +301,8 @@ suite(void) {
     tcase_add_test(tc, test_auth_valid_whole_not_errored);
     tcase_add_test(tc, test_auth_valid_whole_uname);
     tcase_add_test(tc, test_auth_valid_whole_passwd);
+    tcase_add_test(tc, test_auth_valid_whole_lengths);
+    tcase_add_test(tc, test_auth_nul_inside_uname_is_kept);
     tcase_add_test(tc, test_auth_valid_whole_consumes_all);
     tcase_add_test(tc, test_auth_leaves_following_bytes);
     tcase_add_test(tc, test_auth_byte_by_byte_not_done_early);
