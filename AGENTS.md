@@ -8,7 +8,7 @@ violarlas significa que el TP se desaprueba.
 
 Servidor proxy **SOCKSv5** (RFC 1928) con autenticación usuario/contraseña (RFC 1929), escrito en **C11**,
 con **un solo thread** que atiende todas las conexiones mediante **sockets no bloqueantes multiplexados**
-(`pselect` vía el módulo `selector`). Incluye además:
+(`poll` vía el módulo `selector`; hasta la Etapa 5 era `pselect`, ver `docs/etapa6.md`). Incluye además:
 
 - Un **protocolo propio de administración/monitoreo** (métricas y configuración en caliente) en un puerto aparte.
 - Un **cliente** de ese protocolo (ejecutable separado).
@@ -50,7 +50,7 @@ https://claude.ai/artifact/QMrypgpZewyf7eTvTvWphU
 ├── Makefile
 ├── src/                  servidor socks5d: un .c por módulo, agrupados por subsistema
 │   ├── lib/              esqueleto de la cátedra, genérico (no se reformatea: .clang-format propio)
-│   │   ├── selector.c    multiplexor
+│   │   ├── selector.c    multiplexor (poll + self-pipe para avisos de otros threads)
 │   │   ├── stm.c         motor de máquina de estados
 │   │   ├── buffer.c      buffer con punteros R/W
 │   │   ├── parser.c      motor genérico de parsers byte a byte
@@ -70,7 +70,7 @@ https://claude.ai/artifact/QMrypgpZewyf7eTvTvWphU
 │       ├── args.c        línea de comandos con getopt (cátedra)
 │       ├── config.c      configuración en runtime (tabla de claves con rango)
 │       ├── users.c       tabla de usuarios mutable en runtime (64, contrato admin_ops)
-│       ├── passive.c     sockets pasivos (SOCKS y admin), IPv4/IPv6 literal, IPV6_V6ONLY
+│       ├── passive.c     sockets pasivos (SOCKS y admin), IPv4/IPv6 literal, IPV6_V6ONLY; pausa ante EMFILE
 │       ├── metrics.c     contadores (contrato admin_ops: metric_at)
 │       └── log.c         registro de acceso (una línea por request, stdout)
 ├── include/              un .h por módulo, con las mismas carpetas que src/ (lib, socks5, admin,
@@ -81,11 +81,14 @@ https://claude.ai/artifact/QMrypgpZewyf7eTvTvWphU
 │   ├── unit/             *_test.c (libcheck: admin, admin_parser, auth, buffer, config, hello, log, metrics,
 │   │                     netutils, parser, parser_utils, passive, request, resolv, selector, stm, users),
 │   │                     tests.h (helpers cátedra)
-│   └── e2e/              smoke.sh, etapa1.sh, etapa2.sh, etapa3.sh, etapa4.sh, etapa5.sh; stress [etapa 6]
+│   └── e2e/              smoke.sh, etapa1.sh a etapa6.sh, stress.sh (conexiones simultáneas y throughput)
 ├── docs/
 │   ├── protocolo-admin.txt   especificación del protocolo de admin (estilo RFC, versión 1)
 │   ├── informe.pdf                                                     [pendiente, etapa 7]
 │   ├── cambios-esqueleto.md  registro de cambios sobre el código de la cátedra
+│   ├── etapa6.md             Etapa 6: decisiones (poll, self-pipe, EMFILE, timeouts, admin, stress),
+│   │                         cambios por paso y complicaciones. Base del informe para esos temas
+│   ├── stress-resultados.md  resultados de test/e2e/stress.sh (1024, 4096 y 524288 fds)
 │   ├── consigna-20262-r0.txt consigna de la cátedra (Internet-Draft, rev 0)
 │   ├── parser_utils_ejemplo.dot  grafo de ejemplo del esqueleto (era src/foo.dot)
 │   └── patches/              patches originales del esqueleto, ya aplicados con git am
@@ -119,6 +122,8 @@ test/e2e/etapa2.sh bin/socks5d 1080 [valgrind]  # destinos IPv6 (origin en ::1):
 test/e2e/etapa3.sh bin/socks5d 1080 [valgrind]  # auth RFC 1929 con -u juan:1234: hello exige 02, 01 00/01 01, curl user:pass@, usuarios en caliente
 test/e2e/etapa4.sh bin/socks5d 1080 [valgrind]  # registro de acceso en stdout (campos, FQDN, REP 5/7/8) y STATS (historic, current, bytes, auth_failures)
 test/e2e/etapa5.sh bin/socks5d 1080 [valgrind]  # admin en :8080 (puerto + 7000): AUTH, códigos, CONFIG/SET, pipelining, cliente
+test/e2e/etapa6.sh bin/socks5d 1080 [valgrind]  # EMFILE, timeouts de inactividad, admin (timeout, límite, -a), stdout, 600 clientes
+test/e2e/stress.sh bin/socks5d 1080             # stress (~6 min): 1..2000 clientes × ulimit -n 1024/4096/524288 → tabla markdown
 
 # probar a mano
 curl --socks5-hostname juan:1234@127.0.0.1:1080 http://example.com   # manda el FQDN al proxy
@@ -131,12 +136,12 @@ valgrind --leak-check=full --show-leak-kinds=all ./bin/socks5d
 
 Entorno de referencia: VM Ubuntu 26.04 LTS, **aarch64**, gcc 15.2.0, GNU Make 4.4.1, valgrind 3.26.0, check 0.15.2.
 Dependencias: `build-essential git valgrind check pkg-config curl netcat-openbsd iperf3 xxd python3`
-(`python3` solo para `test/e2e/etapa1.sh`, `test/e2e/etapa2.sh`, `test/e2e/etapa3.sh`, `test/e2e/etapa4.sh` y
-`test/e2e/etapa5.sh`: origin HTTP local y clientes de prueba).
+(`python3` para todos los scripts de `test/e2e/` salvo `smoke.sh`: origins locales, clientes de prueba y el
+generador de carga de `stress.sh`).
 El desarrollo se hace por SSH remoto sobre la VM; macOS no es target (faltan `MSG_NOSIGNAL`, etc.).
 
 - `make test` necesita libcheck (`check` + `pkg-config`); sin eso el link falla.
-- Cada verificación (`make test`, `smoke.sh`, `etapa1.sh`, `etapa2.sh`, `etapa3.sh`, `etapa4.sh`, `etapa5.sh`) se corre en tres variantes: normal, bajo valgrind
+- Cada verificación (`make test`, `smoke.sh`, `etapa1.sh` a `etapa6.sh`) se corre en tres variantes: normal, bajo valgrind
   (0 errores, sin leaks) y con ASan/UBSan (`make clean && make debug && make test`). `make test` bajo valgrind:
   `valgrind --leak-check=full --error-exitcode=1 bin/test/foo_test` por suite (valgrind sigue los `fork` de libcheck).
 - `make debug` requiere `make clean` antes: los `.o` de `make` no llevan ASan/UBSan y se mezclarían
@@ -144,8 +149,14 @@ El desarrollo se hace por SSH remoto sobre la VM; macOS no es target (faltan `MS
   así que `make test` (y `make`) posteriores siguen con sanitizers hasta `make clean`. `make clean` va solo
   (`make clean all` se rechaza). Sin make recursivo: `make -j debug test` es seguro.
   Flujo: `make clean && make debug && make test`.
-- El `ulimit -n` de la VM es **524288**. El stress test tiene que dejar registrado con qué límite se corrió,
-  y probarse también con `ulimit -n 1024` y `ulimit -n 4096` (el techo de `FD_SETSIZE` es 1024, ver §7).
+- El límite duro de fds de la VM es **524288** (el blando de una sesión SSH, 1024). `stress.sh` arranca cada
+  proxy con `ulimit -n` 1024, 4096 y 524288 y lo deja en la tabla; resultados en `docs/stress-resultados.md`.
+  Con `poll` ya no hay techo de `FD_SETSIZE` (1024): el máximo de conexiones lo pone `ulimit -n` (2 fds por
+  conexión).
+- `ulimit -n N` en bash fija también el límite **duro**: después no se puede subir en esa shell (usar
+  `ulimit -Sn` para tocar solo el blando). valgrind decide al arrancar cuántos fds ve el programa (el
+  límite blando menos ~12 que se reserva) y no deja subirlo: por eso el paso 9 corre con `ulimit -Sn 4096`
+  (`selector_test` abre un fd 1500).
 
 ### Verificación de una etapa en la VM (para un agente que corre ahí)
 
@@ -162,18 +173,21 @@ test/e2e/etapa2.sh bin/socks5d 1080                      # 4b (~20 s; en la VM ~
 test/e2e/etapa3.sh bin/socks5d 1080                      # 5  (~10 s, el caso 18 espera 5 s a propósito)
 test/e2e/etapa4.sh bin/socks5d 1080                      # 5b (~10 s, el caso 12 mantiene 5 clientes 4 s)
 test/e2e/etapa5.sh bin/socks5d 1080                      # 6
+test/e2e/etapa6.sh bin/socks5d 1080                      # 6b (~1 min)
 test/e2e/etapa3.sh bin/socks5d 1080 valgrind             # 7  (2-3× más lento)
 test/e2e/etapa4.sh bin/socks5d 1080 valgrind             # 7b
 test/e2e/etapa5.sh bin/socks5d 1080 valgrind             # 8
 test/e2e/etapa2.sh bin/socks5d 1080 valgrind             # 8b (levanta 3 proxies bajo valgrind)
+test/e2e/etapa6.sh bin/socks5d 1080 valgrind             # 8c (~2 min; 2 casos se saltean, ver docs/etapa6.md 3.6)
 VG="valgrind -q --leak-check=full --error-exitcode=1"
-for t in bin/test/*_test; do $VG $t | tail -1; done                                       # 9
+(ulimit -Sn 4096; for t in bin/test/*_test; do $VG $t | tail -1; done)                   # 9
 for i in $(seq 1 30); do $VG bin/test/resolv_test >/dev/null 2>&1 || echo "falla $i"; done; echo fin   # 9b (~1 min; carreras de threads)
 make clean && make debug && make test                # 10 ASan/UBSan
 test/e2e/etapa2.sh bin/socks5d 1080                      # 10b bajo ASan/UBSan
 test/e2e/etapa3.sh bin/socks5d 1080                      # 11 bajo ASan/UBSan
 test/e2e/etapa4.sh bin/socks5d 1080                      # 11b bajo ASan/UBSan
 test/e2e/etapa5.sh bin/socks5d 1080                      # 12 bajo ASan/UBSan
+test/e2e/etapa6.sh bin/socks5d 1080                      # 12b bajo ASan/UBSan
 make clean
 ```
 
@@ -182,17 +196,19 @@ Salida esperada:
 | # | Qué mirar | Esperado |
 |---|---|---|
 | 1, 10 | líneas con `warning:` o `error:` | ninguna |
-| 2, 10 | una línea `100%: Checks: N, Failures: 0, Errors: 0` por suite | 17 suites: admin_parser 23, admin 34, auth 22, buffer 1, config 20, hello 7, log 11, metrics 19, netutils 2, parser 1, parser_utils 1, passive 4, request 27, resolv 6, selector 11, stm 1, users 34 |
+| 2, 10 | una línea `100%: Checks: N, Failures: 0, Errors: 0` por suite | 17 suites: admin_parser 23, admin 34, auth 22, buffer 1, config 22, hello 7, log 11, metrics 19, netutils 2, parser 1, parser_utils 1, passive 4, request 27, resolv 6, selector 16, stm 1, users 34. `resolv` puede fallar en la VM por un DNS lento (ver abajo) |
 | 3 | líneas `ok` / `FAIL` | 5 `ok`, 0 `FAIL`; `SIGTERM: exit code 0` |
 | 4 | última línea | `== etapa1: todo ok` (16 `ok`; el caso `http://1.1.1.1` se salta sin internet) |
 | 4b, 10b | última línea | `== etapa2: todo ok` (19 `ok`; necesita loopback IPv6). Los casos 8 y 13 dicen si ejercitan la iteración (solo si `localhost` resuelve primero a `::1`) |
 | 5, 11 | última línea | `== etapa3: todo ok` (21 `ok`) |
 | 5b, 11b | última línea | `== etapa4: todo ok` (20 `ok`; necesita `date -d`, GNU) |
 | 6, 12 | última línea | `== etapa5: todo ok` (26 `ok`) |
-| 7, 7b, 8, 8b | antes del `todo ok` | `valgrind: All heap blocks were freed -- no leaks are possible` y `valgrind: ERROR SUMMARY: 0 errors from 0 contexts` |
+| 6b, 12b | última línea | `== etapa6: todo ok` (31 `ok`; necesita `/proc`) |
+| 8c | última línea | `== etapa6: todo ok` (29 `ok` y 2 `skip`) |
+| 7, 7b, 8, 8b, 8c | antes del `todo ok` | `valgrind: All heap blocks were freed -- no leaks are possible` y `valgrind: ERROR SUMMARY: 0 errors from 0 contexts` (en 8c, una vez por proxy) |
 | 9 | una línea por suite | `100%: ...` sin ninguna línea `==PID==` de valgrind en medio |
 | 9b | salida | solo `fin`, ninguna línea `falla N`. Una sola falla en 30 es un bug (ya no hay ventana conocida: §5, "Threads joinables") |
-| 11, 11b, 12 | sección `--- stderr del proxy:` al final | ausente o vacía. `AddressSanitizer`, `LeakSanitizer` o `runtime error:` = falla |
+| 11, 11b, 12, 12b | sección `--- stderr del proxy:` al final | ausente o vacía (las líneas de arranque `Listening on` / `Management on` no se muestran). `AddressSanitizer`, `LeakSanitizer` o `runtime error:` = falla |
 
 Cómo clasificar una falla:
 
@@ -204,9 +220,12 @@ Cómo clasificar una falla:
 - `FAIL` en un caso con el proxy vivo → bug de código o del script. Guardar la línea `FAIL` completa (trae lo
   que llegó vs. lo esperado) y la sección `--- stderr del proxy:`.
 - `SIGTERM: exit code` ≠ 0 bajo valgrind → leak o error de memoria; el script imprime las líneas `definitely
-  lost` / `ERROR SUMMARY` y el log completo. **Excepción conocida**: si el log dice `Syscall param pselect6(sig)
-  points to unaddressable byte(s)` (y el stderr del proxy `serving: Bad address`, exit 2), es el falso
-  positivo de valgrind de §7, no un bug: repetir la corrida y anotarlo como intermitente.
+  lost` / `ERROR SUMMARY` y el log completo. (El falso positivo `pselect6(sig)` de las etapas anteriores ya no
+  puede aparecer: desde la Etapa 6 no hay `pselect` ni señal de aviso, ver §7.)
+- `test_resolv_unknown_name` falla con `Assertion '1 == block_calls' failed ... block_calls == 0` → el DNS
+  tardó más que los 20 s que espera el test en contestar que `no-existe.invalid` no existe. En la VM
+  `getent ahosts no-existe.invalid` tarda de 11 a 20 s (systemd-resolved prueba también los dominios de
+  búsqueda). Entorno, no código: repetir y anotarlo como intermitente (`docs/etapa6.md`, 3.8).
 - `100%` con `Checks` distinto de la tabla → se agregaron o perdieron tests; no es falla pero hay que
   actualizar esta tabla y §9.
 - Un `FAIL` que no se repite al correr de nuevo → anotarlo igual como intermitente, con la salida. No
@@ -221,7 +240,7 @@ línea "Verificado ..." de la etapa correspondiente con la arquitectura, la fech
 ### Tres capas desacopladas
 
 ```
-selector (pselect)  →  socksv5_read/write/block/close(key)  →  stm_handler_*  →  on_read_ready/... del estado actual
+selector (poll)     →  socksv5_read/write/block/close(key)  →  stm_handler_*  →  on_read_ready/... del estado actual
    no sabe de SOCKS         8 líneas de pegamento                 salta de estado      devuelve el próximo estado
 ```
 
@@ -276,8 +295,9 @@ seguir copiando en la otra dirección. La conexión termina cuando ambas direcci
 `struct resolv_job` (copia del nombre y del puerto) y lanza un thread (joinable, ver "Apagado") con todas
 las señales bloqueadas. El thread hace `getaddrinfo(name, port, {AF_UNSPEC, SOCK_STREAM, IPPROTO_TCP,
 AI_NUMERICSERV})`, deja el resultado **en el job** y avisa con `selector_notify_block(selector, client_fd, s)`.
-El selector interrumpe su `pselect` por señal y llama `handle_block` → `on_block_ready` de RESOLV
-(`resolv_block`), que retira el resultado con `resolv_take` y conecta.
+El aviso escribe un byte en el self-pipe del selector, su `poll` vuelve y llama `handle_block` →
+`on_block_ready` de RESOLV (`resolv_block`), que retira el resultado con `resolv_take` y conecta. (Hasta la
+Etapa 5 el aviso era `pthread_kill` con SIGALRM y `pselect`; ver `docs/etapa6.md` §1.2.)
 
 - El thread **nunca toca el `struct socks5`**: `s` viaja solo como identificador para el selector.
 - Quién libera el job lo decide un mutex (`resolv.c`): si el thread termina primero, lo libera
@@ -349,15 +369,18 @@ actividad. Usos:
   transición pasa por la `stm`, sin tocar `stm.c`. Al terminar cada intento (o al quedarse sin direcciones)
   el plazo vuelve a 0, para que uno viejo no cierre la conexión antes de mandar el reply.
 
-Es el mecanismo a reusar para los timeouts de inactividad (etapa 6).
+- Inactividad (Etapa 6, `idle_timeout`): al aceptar, plazo para HELLO, AUTH y REQUEST, que **no** se
+  renueva con cada byte (un cliente que manda de a uno no lo estira); en COPY se fija al entrar y se renueva
+  con cada `recv`/`send` con `n > 0` (salvo `lingering`: tras `copy_fail` rige `linger_timeout`). Vencido,
+  el sweep cierra. Detalle y valores en `docs/etapa6.md` §1.4.
 
 ### Configuración en runtime (config.c)
 
 Tabla `defs[]` de claves con nombre, rango y valor: `buffer_size` (1024–65536, 4096), `linger_timeout`
-(1–9 s, 5) y `connect_timeout` (1–60 s, 10). `config_get(CONFIG_*)` lee, `config_set(nombre, valor)` valida (`CONFIG_UNKNOWN_KEY`,
-`CONFIG_OUT_OF_RANGE`) y `config_entry(i, ...)` recorre para `CONFIG`. Para agregar una clave (p. ej.
-inactividad en la etapa 6) alcanza con un valor nuevo en `enum config_key` y una fila en `defs[]`:
-el admin la lista y la deja cambiar sin tocarlo.
+(1–9 s, 5), `connect_timeout` (1–60 s, 10) e `idle_timeout` (1–3600 s, 120; Etapa 6). `config_get(CONFIG_*)` lee, `config_set(nombre, valor)` valida (`CONFIG_UNKNOWN_KEY`,
+`CONFIG_OUT_OF_RANGE`) y `config_entry(i, ...)` recorre para `CONFIG`. Para agregar una clave alcanza con
+un valor nuevo en `enum config_key` y una fila en `defs[]` (así se agregó `idle_timeout`): el admin la
+lista y la deja cambiar sin tocarlo.
 
 `socks5_new` lee `buffer_size` al crear cada conexión: los dos buffers van al final de `struct socks5`
 (miembro flexible `raw_buff[]`, una sola alocación de `sizeof(struct socks5) + 2 * buffer_size`) y el tamaño queda
@@ -376,6 +399,10 @@ Especificación completa en `docs/protocolo-admin.txt`. Texto por líneas (CRLF 
   `ADMIN_LINE_MAX` (512) bytes, el parser y una `stm` de dos estados: `ADMIN_WRITE` (vacía `wb`; si quedó una
   respuesta multilínea a medias la continúa; si no, procesa lo que ya hay en `rb` antes de pedir `OP_READ`) y
   `ADMIN_READ` (`recv`, parser, ejecuta). Arranca en `ADMIN_WRITE` con el saludo.
+- Etapa 6: como mucho `ADMIN_MAX_CONNECTIONS` (8) sesiones; una más recibe `-ERR 429` y se cierra. Plazo
+  `idle_timeout`: sin `AUTH`, desde el accept y sin renovarse; autenticada, se renueva con cada byte del
+  cliente. `admin.c` lleva su lista de sesiones y `admin_sweep` (main.c la llama después de
+  `socksv5_sweep`).
 - La lógica de sesión (`admin_session_*`) no toca sockets: escribe en un `buffer`. Las respuestas multilínea se
   generan por partes con un cursor (`admin_session_continue`), nunca se asume que entran enteras. Así se
   prueba en `test/unit/admin_test.c` sin red.
@@ -425,14 +452,22 @@ si ATYP desconocido), `puerto destino`, `REP` decimal. Bytes de control y espaci
 se cambian por `?` (vienen del cliente: un `\n` inventaría registros). Se escribe en `request_reply`, al
 decidir el REP (una línea por request respondido; conexiones que mueren antes del request no dejan línea).
 `main.c` pone stdout en modo línea (`setvbuf(_IOLBF)`) para que cada registro salga en el acto aunque
-stdout sea un pipe o archivo. Los mensajes de diagnóstico van a stderr (los de arranque `Listening on` /
-`Management on` todavía salen por stdout: sacarlos es un pendiente de la etapa 6).
+stdout sea un pipe o archivo. Todo lo demás va a stderr: diagnóstico, los mensajes de arranque
+`Listening on` / `Management on` y el aviso de SIGTERM (Etapa 6; antes salían por stdout).
 
 ### Estado compartido sin locks
 
 Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde el thread del selector
 (incluyendo los handlers del protocolo de admin). No hace falta mutex. El único thread aparte (DNS) solo escribe
-`origin_resolution` de su propia conexión antes de notificar.
+el resultado en su `resolv_job` (bajo el mutex de `resolv.c`) y avisa con `selector_notify_block`, que encola
+bajo el mutex del selector y escribe en el self-pipe.
+
+### Sin fds (EMFILE/ENFILE) — Etapa 6
+
+Si `accept` falla con `EMFILE`/`ENFILE`, el pasivo (SOCKS o admin) pasa a `OP_NOOP` (`passive_pause`) y las
+conexiones esperan en el backlog; vuelve a `OP_READ` (`passive_resume`) cuando se cierra cualquier conexión
+(`socksv5_close`, `admin_conn_close`) o, como mucho una vez por segundo, por `passive_retry` (main.c). Sin
+esto el loop quedaba al 100 % de CPU. Ver `docs/etapa6.md` §1.3.
 
 ## 6. Convenciones de código
 
@@ -463,7 +498,7 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
 - Todo bug del esqueleto que se corrige lleva su test de regresión, que tiene que fallar con el código viejo.
 - `recv`/`send` siempre con `MSG_NOSIGNAL` en `send` (evita SIGPIPE) o `signal(SIGPIPE, SIG_IGN)` en `main`.
 - Errores de `selector_*` se verifican siempre (`SELECTOR_SUCCESS`). Un fd nunca se cierra sin desregistrarlo
-  antes (`selector_unregister_fd`), o `pselect` falla con `EBADF`.
+  antes (`selector_unregister_fd`), o `poll` lo marca con `POLLNVAL` y el selector termina con error.
 - No hardcodear tamaños de buffer ni timeouts: salen de la configuración en runtime (`config.c`), leídos al crear
   cada conexión.
 - Logs de acceso a `stdout`, una línea por conexión: `fecha ISO 8601, usuario, ip:puerto cliente, destino tal
@@ -475,14 +510,18 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
 
 - `selector_fd_set_nio` usaba `F_GETFD` donde debe usar `F_GETFL`. **Corregido** en la Etapa 0, con test de
   regresión en `selector_test.c` (agregado el 2026-12-05); mencionar en el informe.
-- `ITEMS_MAX_SIZE = FD_SETSIZE = 1024`: 500 clientes × 2 fds está al borde. Decisión pendiente: documentar el
-  techo o reimplementar `selector.c` con `poll` manteniendo la interfaz de `selector.h`.
+- `ITEMS_MAX_SIZE = FD_SETSIZE = 1024`: 500 clientes × 2 fds estaba al borde. **Resuelto** en la Etapa 6:
+  `selector.c` usa `poll` (misma interfaz de `selector.h`; solo salió el campo `signal` de `selector_init`) y
+  el máximo es `RLIMIT_NOFILE`. Al sacar el techo aparecieron dos bugs que tapaba (registro de un fd igual a
+  `fd_size` fuera del arreglo; `unregister`/`set_interest` sin mirar la capacidad), corregidos con
+  regresión. Ver `docs/etapa6.md`.
 - `listen(fd, 20)` en `main.c` era poco para el stress test. **Corregido** en la Etapa 0 (`listen(fd, 128)`).
 - `main.c`: `select_timeout` bajado de 10 s a 1 s y llamada a `socksv5_sweep` después de cada
   `selector_select` (ver "Plazos" en §5). Etapa 1.
 - `main.c` escuchaba solo en `AF_INET`. **Corregido** en la Etapa 2: `-l` acepta IPv4 o IPv6 literal y sin `-l`
   escucha en `0.0.0.0` y `::` (`passive_socket`, con `IPV6_V6ONLY`; sin IPv6 en el host sigue solo con IPv4).
-- valgrind (3.24 x86_64, 3.26 aarch64; glibc ≥ 2.41) reporta a veces "Syscall param pselect6(sig) points to
+- **Resuelto en la Etapa 6** (opción (a): self-pipe en `selector.c`, sin `pselect` ni señales; `etapa2.sh ...
+  valgrind` 10 de 10 limpias). Lo que sigue queda como historia: valgrind (3.24 x86_64, 3.26 aarch64; glibc ≥ 2.41) reportaba a veces "Syscall param pselect6(sig) points to
   unaddressable byte(s)" cuando una señal (SIGTERM, o el SIGALRM del aviso de DNS) llega durante el `pselect`.
   Es falso: el `sig` que pasamos es `&emptyset`, un static válido, y la struct `{ss, len}` está en el stack de
   glibc. Lo que se entendió en la Etapa 4 (2026-12-06): al creerlo inválido valgrind **reemplaza el argumento
@@ -513,11 +552,16 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
   anterior hacía `pthread_kill(0, ...)` → SIGSEGV (glibc ≥ 2.34). Lo exponía `resolv_test` de forma
   intermitente en la VM (el thread de DNS terminaba antes del primer `select`); en el servidor no se da.
   **Corregido** en la Etapa 4: `selector_new` asigna `pthread_self()`. Regresión en `selector_test.c` (11).
+  (Desde la Etapa 6 el aviso es por self-pipe y `selector_thread` no existe; el check queda.)
 - `hello_process` solo aceptaba método `0x00`. **Corregido** en la Etapa 3: `on_hello_method` exige `0x02` si
   hay usuarios cargados y `0x00` si no.
 - `socksv5_passive_accept`: si `accept` falla con `EMFILE`/`ENFILE`, la conexión queda en el backlog, el fd
-  pasivo sigue listo y el loop queda al 100 % de CPU. **Pendiente** (etapa 6, aparece con `ulimit -n 1024`):
-  pasar el fd pasivo a `OP_NOOP` y volver a `OP_READ` al liberar una conexión.
+  pasivo sigue listo y el loop queda al 100 % de CPU (medido: 200 de 200 ticks en 2 s). **Corregido** en la
+  Etapa 6 (también en `admin_passive_accept`): el pasivo pasa a `OP_NOOP` y vuelve a `OP_READ` al liberar
+  una conexión o en un reintento por segundo (§5, "Sin fds").
+- `main.c` instalaba SIGTERM/SIGINT con `signal()`: con `_POSIX_C_SOURCE` glibc le da semántica System V
+  (handler de un solo uso) y un segundo SIGTERM mataba el proceso (bajo Rosetta, el primero). **Corregido**
+  en la Etapa 6 con `sigaction`. El handler escribía con `printf` a stdout: ahora `write` a stderr.
 - `socks5nio.c` original **no compilaba**: tenía huecos (`…`) en el enum de estados, en los structs por estado,
   en `struct socks5` y en la tabla `client_statbl`, y referenciaba headers inexistentes (`hello.h`, `request.h`,
   `socks5.h`, `socks5nio.h`). En la Etapa 0 se crearon `socks5.h` (constantes), `socks5nio.h`, `hello.{h,c}` y
@@ -525,8 +569,7 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
   los estados quedó como `TODO(etapa-1)`. Además `hello_process` no enviaba el `05 FF` antes de cerrar,
   `d->method` quedaba sin inicializar y `main.c` salía con código 1 en la terminación normal. Todo documentado
   en `docs/cambios-esqueleto.md`.
-- Siguen pendientes: `-N` en `args.c` y `EMFILE` en `accept`
-  (también en `admin_passive_accept`, mismo arreglo).
+- Sigue pendiente: `-N` en `args.c`.
 - La VM de referencia es aarch64, pero la cátedra probablemente corrija en **x86_64**. Antes de la entrega hay
   que correr toda la secuencia de §4 en las dos arquitecturas. Al cierre de la Etapa 3 (2026-12-05) la
   secuencia completa (`make test`, `smoke.sh`, `etapa1.sh`, `etapa3.sh`, `etapa5.sh`, normal, valgrind y
@@ -683,19 +726,45 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   - Sabido, sin test (escenario raro): después de `QUIT` o del tercer `AUTH` fallido, si el cliente mandó
     más datos que quedaron sin leer, el `close` sale con RST y puede perderse la última respuesta. Arreglo:
     cierre como CLOSING (`shutdown` + descartar hasta EOF con plazo).
-- [ ] Etapa 6: timeouts, decisión poll vs select, stress tests, valgrind limpio. Seguridad del admin (code
-  review de la etapa 5): timeout de inactividad y límite de conexiones de admin (hoy una conexión sin `AUTH`
-  ocupa un fd para siempre); validar `-a` en `args.c` (usuario y clave no vacíos, bytes 0x21–0x7E, ≤ 255);
-  sacar "Management on TCP ..." de stdout (reservado al log de acceso). El stress tiene que responder
-  (va al informe, lo exige la consigna): máxima cantidad de conexiones simultáneas y cómo se degrada el
-  throughput.
+- [x] Etapa 6 (rama `etapa-6`, sin mergear): escalabilidad, timeouts, seguridad del admin y stress.
+  **Todo el detalle (decisiones con alternativas, cambios por paso, complicaciones) está en
+  `docs/etapa6.md`**; resultados del stress en `docs/stress-resultados.md`. Un commit por paso:
+  - [x] Paso 1: `selector.c` con `poll` (misma interfaz), máximo según `RLIMIT_NOFILE`; dos bugs del
+    esqueleto que tapaba el techo, con regresión; `main.c` instala SIGTERM/SIGINT con `sigaction`
+    (`signal()` tenía semántica System V). `selector_test` 11 → 14.
+  - [x] Paso 2: aviso de DNS por self-pipe, sin señales ni `pselect` (opción (a) de §7); sale el campo
+    `signal` de `selector_init`. Desaparece el falso positivo `pselect6(sig)`: `etapa2.sh ... valgrind` 10 de
+    10 limpias. `selector_test` 15. Arreglo posterior: arreglo de `poll` compacto (con el pipe en una
+    entrada extra, `poll` daba `EINVAL` con el último fd en uso); `selector_test` 16.
+  - [x] Paso 3: `EMFILE`/`ENFILE` en el accept de SOCKS y admin (§5, "Sin fds"): 0 % de CPU sin fds (antes
+    100 %).
+  - [x] Paso 4: `idle_timeout` (1–3600 s, 120) en HELLO, AUTH y REQUEST (desde el accept, sin renovarse) y
+    COPY (se renueva con cada byte). `config_test` 22.
+  - [x] Paso 5: admin con timeout (sin `AUTH`, sin renovarse), límite de 8 sesiones (`-ERR 429`) y `-a`
+    validado (0x21–0x7E).
+  - [x] Paso 6: `Listening on`, `Management on` y el aviso de SIGTERM a stderr; stdout solo para el registro.
+  - [x] Paso 7: `test/e2e/stress.sh`. Con `ulimit -n` 1024 entran ~510 conexiones simultáneas; con 4096 y
+    524288, 2000 sin errores. El throughput total baja de ~1–2 GB/s (1–100 clientes) a ~330 MB/s (2000) en
+    la VM, con el proxy al ~100 % de un core: el límite es el thread único.
+  - [x] Paso 8: `test/e2e/etapa6.sh`, 31 casos (EMFILE, timeouts, admin, stdout, 600 clientes con fds > 1024).
+  - Intermitente de entorno, no de código: `test_resolv_unknown_name` en la VM cuando el DNS tarda más de
+    20 s con `.invalid` (§4).
+  - Verificado el 2026-12-06 con la secuencia completa de §4 (23 pasos, incluidos 6b, 8c y 12b de
+    `etapa6.sh`) en la VM aarch64 (Ubuntu 26.04, gcc 15.2.0, valgrind 3.26.0, `ulimit -n` 1024 / duro
+    524288, puerto 2080) y en x86_64 (contenedor Ubuntu 25.04, gcc 14.2.0, valgrind 3.24.0, puerto 1080):
+    `make` y `make debug` sin warnings; 17 suites al 100 % (normal, bajo valgrind con `ulimit -Sn 4096` y con
+    ASan/UBSan); smoke 5, etapa1 16, etapa2 19, etapa3 21, etapa4 20, etapa5 26 y etapa6 31 `ok` (bajo
+    valgrind 29 + 2 `skip`); valgrind 0 errores y sin leaks; ASan/UBSan sin reportes; 9b limpio (30 de 30).
+    `stress.sh` completo en las dos arquitecturas: `== stress: todo ok`.
 - [ ] Etapa 7: informe (11 secciones en orden), README, script de demo.
 - [ ] 2.ª entrega: sniffer de credenciales POP3 (requisito 9 de la consigna), probablemente apagable con `-N`.
 
 ### Estado actual (2026-12-06)
 
 - Ramas: `main` tiene las Etapas 1, 5, 3, 2 y 4 completas (merges de `etapa-1-proxy`, `etapa-5-admin` y
-  `etapa-3-auth` el 2026-12-05, y de `etapa-2` y `etapa-4-metricas-log` el 2026-12-06).
+  `etapa-3-auth` el 2026-12-05, y de `etapa-2` y `etapa-4-metricas-log` el 2026-12-06). La Etapa 6 está
+  completa en la rama `etapa-6` (8 pasos, verificada en las dos arquitecturas), **sin mergear ni pushear**:
+  falta la revisión del grupo.
 - Regla: el `AGENTS.md` de `main` refleja siempre el estado completo del proyecto, incluido el trabajo que
   todavía está en otras ramas. Cada vez que se actualiza en una rama, llevar el mismo archivo a `main`.
 - Qué funciona: proxy SOCKS5 hacia destinos IPv4, IPv6 y FQDN (resolución en un thread, prueba todas las
@@ -704,18 +773,23 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   un reply de error, plazos por conexión, protocolo de admin en `127.0.0.1:8080` (`-L`, `-P`, `-a`),
   `CONFIG`/`SET` de `buffer_size`, `linger_timeout` y `connect_timeout` en caliente, cliente `bin/client`, autenticación
   usuario/contraseña (RFC 1929) exigida cuando hay `-u`, usuarios en caliente por el admin (`USERS`, `ADDUSER`,
-  `DELUSER`, `PASSWD`), registro de acceso en stdout y métricas por `STATS` (`bin/client stats`).
-- Qué no: timeouts de inactividad (hay plazo tras un error y para resolver/conectar), informe.
-- Verificado en las dos arquitecturas (x86_64 y VM aarch64) al cierre de la Etapa 4 (2026-12-06); repetir al
-  cerrar cada etapa (ver §7).
-- Siguiente: Etapa 6 (timeouts de inactividad, stress, `select` vs `poll`, falso positivo de `pselect6` en
-  valgrind) y Etapa 7 (informe).
-- Decisiones abiertas del grupo: `python3` como dependencia de test (§2.4, lo usan `test/e2e/etapa1.sh` y
-  `test/e2e/etapa5.sh`); `select` vs `poll` (§7). Decidido en la Etapa 3: con usuarios cargados se exige `0x02`.
+  `DELUSER`, `PASSWD`), registro de acceso en stdout y métricas por `STATS` (`bin/client stats`). En
+  `etapa-6`: `poll` sin techo de 1024 fds (2000 clientes simultáneos probados), aviso de DNS por self-pipe,
+  accept pausado sin fds, timeouts de inactividad (`idle_timeout`), admin con timeout, límite de sesiones y
+  `-a` validado, stdout solo con el registro, stress test con resultados.
+- Qué no: informe (Etapa 7), `-N` (2.ª entrega).
+- Verificado en las dos arquitecturas (x86_64 y VM aarch64) al cierre de la Etapa 6 (2026-12-06, rama
+  `etapa-6`); repetir al cerrar cada etapa (ver §7).
+- Siguiente: revisar y mergear `etapa-6`; Etapa 7 (informe: `docs/etapa6.md` y `docs/stress-resultados.md`
+  ya tienen el material de escalabilidad, timeouts y stress).
+- Decisiones abiertas del grupo: `python3` como dependencia de test (§2.4, lo usan los scripts de `test/e2e/` salvo `smoke.sh`).
+  Decidido en la Etapa 6 (pendiente de revisión del grupo): `poll` + self-pipe en vez
+  de `pselect` + señal, `idle_timeout` único de 120 s, 8 sesiones de admin. Decidido en la Etapa 3: con
+  usuarios cargados se exige `0x02`.
   Decidido: el protocolo de admin es texto por líneas (estilo POP3), ver `docs/protocolo-admin.txt`.
   Decidido en la Etapa 2: al apagar se espera hasta 5 s a los threads de resolución en vez de cancelarlos
-  (§5, "DNS en thread"). Decidido en la Etapa 4: threads de resolución joinables (§5). Abierto: el falso
-  positivo de valgrind en `pselect6` (§7, con las opciones evaluadas y el mecanismo entendido).
+  (§5, "DNS en thread"). Decidido en la Etapa 4: threads de resolución joinables (§5). Resuelto en la
+  Etapa 6: el falso positivo de valgrind en `pselect6` (ya no hay `pselect`).
 
 ## 10. Referencias
 
@@ -723,5 +797,8 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
 - RFC 1929 — Username/Password Authentication for SOCKS V5
 - RFC 6724 — orden de direcciones que devuelve `getaddrinfo`
 - POSIX.1-2008 Utility Conventions (argumentos de línea de comandos)
-- "The new pselect() system call", LWN, 2006 — por qué el selector usa `pselect` y señales
+- "The new pselect() system call", LWN, 2006 — por qué el esqueleto usaba `pselect` y señales (reemplazado
+  en la Etapa 6)
+- D. J. Bernstein, "The self-pipe trick" (https://cr.yp.to/docs/selfpipe.html) — el aviso entre threads del
+  selector desde la Etapa 6
 - Esqueleto de la cátedra: Juan F. Codagnone, ITBA, 2017–2018 (selector, stm, buffer, parser, netutils, args, socks5nio)

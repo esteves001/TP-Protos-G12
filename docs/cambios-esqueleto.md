@@ -44,8 +44,8 @@ Formato: archivo, qué se cambió, por qué, commit.
   `FD_SETSIZE` (1024) y un fd ≥ 1024 en un `fd_set` escribía fuera de él;
   con 500 clientes se usan ~1006 fds. Los `fd_set master_*/slave_*` pasan a
   un arreglo `struct pollfd pfds[]` paralelo a `fds` (`events` = interés,
-  `revents` = resultado; un fd sin interés lleva `fd = -1` para que
-  `POLLHUP` no lo despierte en cada vuelta). Desde el arreglo posterior al
+  `revents` = resultado; un fd sin interés no se le pasa a `poll`, para
+  que `POLLHUP` no lo despierte en cada vuelta). Desde el arreglo posterior al
   paso 2, `pfds` es compacto y se arma antes de cada `poll`
   (`pollfd_build`: self-pipe + fds con interés; cada item guarda su `pidx`
   para que `unregister` limpie su `revents`): indexado por fd más la

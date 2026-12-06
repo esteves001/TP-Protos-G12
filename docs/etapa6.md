@@ -43,8 +43,8 @@ quietas, `epoll` escalaría mejor. No es el caso de uso del TP, y `epoll` atarí
 llevar la cuenta de qué fds ya están dados de alta en el kernel. Además se pierde la máscara atómica de
 `pselect` (ver 1.2: se reemplaza el aviso por señal).
 
-**Tamaño del arreglo:** sigue siendo una tabla indexada por número de fd (como el esqueleto), que crece por
-duplicación. El máximo ya no es `FD_SETSIZE` sino el límite blando de `RLIMIT_NOFILE`, leído con
+**Tamaño de la tabla:** la de items (`fds`) sigue indexada por número de fd (como el esqueleto) y crece por
+duplicación; el arreglo que se le pasa a `poll` es aparte y compacto (ver 1.2). El máximo ya no es `FD_SETSIZE` sino el límite blando de `RLIMIT_NOFILE`, leído con
 `getrlimit` cada vez que hay que crecer (el proceso puede cambiarlo en caliente). `selector_new(n)` toma `n`
 como sugerencia y lo recorta al máximo en vez de fallar: bajo valgrind con `ulimit -n 1024` el programa ve
 1012 fds y el `selector_new(1024)` de `main.c` habría dejado al servidor sin arrancar.
@@ -52,8 +52,9 @@ como sugerencia y lo recorta al máximo en vez de fallar: bajo valgrind con `uli
 **Un fd sin interés no se le pasa a `poll`:** `poll` informa `POLLHUP`/`POLLERR` aunque `events` sea 0. Si
 un fd con interés `OP_NOOP` (p. ej. un lado del COPY con los dos buffers trabados, o el pasivo pausado por
 `EMFILE`) quedara en el arreglo con `events = 0`, un `POLLHUP` lo despertaría en cada vuelta: CPU al 100 %.
-Por eso esas entradas llevan `fd = -1`, que `poll` ignora. Es lo mismo que pasaba con `select`, donde un fd
-sin interés no estaba en ningún `fd_set`.
+Por eso esos fds no entran al arreglo de `poll` (en el paso 1 iban con `fd = -1`, que `poll` ignora; desde
+el arreglo compacto directamente no se agregan). Es lo mismo que pasaba con `select`, donde un fd sin interés
+no estaba en ningún `fd_set`.
 
 **Qué cuenta como listo:** `select` marcaba un socket con error o cerrado como legible y escribible. `poll`
 lo informa aparte, así que `POLLERR | POLLHUP` se suman tanto a la lectura como a la escritura (el handler
@@ -269,6 +270,13 @@ Archivos: `src/lib/selector.c` (esqueleto, anotado en `docs/cambios-esqueleto.md
 | `EBADF` de `pselect` (fd cerrado sin desregistrar) | `POLLNVAL` en `revents`: mismo mensaje `Bad descriptor detected` y `SELECTOR_IO` |
 | `ITEMS_MAX_SIZE` = `FD_SETSIZE` | `items_max_size()` = `RLIMIT_NOFILE` blando |
 | `INVALID_FD(fd)`: `fd < 0 \|\| fd >= 1024` | `fd < 0`; además `FD_OUT_OF_RANGE` contra la capacidad actual |
+
+Así quedó en el paso 1 (arreglo `pfds` indexado por fd). **Estado final**, después del arreglo posterior al
+paso 2 (1.2 y 3.5): `pfds` es compacto y lo arma `pollfd_build` antes de cada `poll` (self-pipe en
+`pfds[0]`, después los fds con interés); `items_update_pollfd` y `pollfd_init` desaparecen
+(`selector_set_interest` solo cambia `item->interest`); cada item guarda su posición `pidx`, y
+`selector_unregister_fd` hace `pfds[pidx].revents = 0` (el equivalente del `FD_CLR`); `handle_iteration`
+recorre el arreglo compacto; la llamada es `poll(pfds, npfds, timeout_ms)`.
 
 Bugs del esqueleto que aparecieron al sacar el techo (los tapaba `INVALID_FD`):
 
