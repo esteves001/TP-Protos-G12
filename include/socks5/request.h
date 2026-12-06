@@ -152,6 +152,22 @@ enum socks5_rep
 errno_to_rep(const int e);
 
 /**
+ * REP correspondiente al resultado de getaddrinfo(3) para un FQDN.
+ *
+ *   - 0                                   -> SOCKS5_REP_SUCCEEDED
+ *   - EAI_NONAME, EAI_FAIL, EAI_AGAIN
+ *     (y EAI_NODATA / EAI_ADDRFAMILY si
+ *     la plataforma los define)           -> SOCKS5_REP_HOST_UNREACHABLE
+ *   - EAI_SYSTEM                          -> errno_to_rep(`saved_errno')
+ *   - cualquier otro (EAI_MEMORY, hints
+ *     inválidos, ...)                     -> SOCKS5_REP_GENERAL_FAILURE
+ *
+ * `saved_errno' es el errno que dejó getaddrinfo: solo se usa con
+ * EAI_SYSTEM, y hay que guardarlo antes de llamar a cualquier otra cosa.
+ */
+enum socks5_rep gai_error_to_rep(const int gai_error, const int saved_errno);
+
+/**
  * serializa en buff la respuesta al request: VER REP RSV ATYP BND.ADDR
  * BND.PORT.
  *

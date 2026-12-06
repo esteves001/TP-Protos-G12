@@ -14,6 +14,18 @@ Formato: archivo, qué se cambió, por qué, commit.
   pisar `O_APPEND` u otros flags del archivo. Etapa 0.
 - Nota: el `fcntl(i, F_GETFD, 0)` en el manejo de `EBADF` dentro de
   `selector_select` es correcto (solo detecta si el fd es válido) y queda.
+- `selector_notify_block(s, fd)` → `selector_notify_block(s, fd, data)`.
+  `handle_block_notifications` buscaba al destinatario del aviso solo por
+  número de fd: si la conexión que lanzó el trabajo (el `getaddrinfo` de
+  RESOLV) se cerraba y su fd se reusaba antes del aviso, el resultado le
+  llegaba a la conexión nueva. Ahora el job guarda el `data` del que lo
+  lanzó (el campo `data` de `struct blocking_job` ya existía, sin usar) y el
+  aviso se despacha solo si el fd sigue registrado con ese mismo `data`; si
+  no, se descarta. Regresión en `selector_test.c`
+  (`test_selector_notify_block_reused_fd`, falla con el código viejo). La
+  comparación de punteros alcanza porque la conexión retiene una referencia
+  mientras corre el trabajo, así que su `struct socks5` no vuelve al pool
+  ni se reusa antes del aviso. Etapa 2.
 
 ## stm.h
 
@@ -99,6 +111,16 @@ faltantes..."):
 - `signal(SIGPIPE, SIG_IGN)` agregado antes del loop.
 - Socket pasivo toma dirección y puerto de `-l`/`-p` (antes solo el puerto
   posicional y `INADDR_ANY`).
+- Etapa 2: el socket pasivo SOCKS se abre con `passive_socket` (módulo nuevo
+  `passive.c`, que también usa el admin) y acepta IPv6. Sin `-l` se abren
+  dos: `0.0.0.0` y `::` (con `IPV6_V6ONLY`, si no Linux rechaza el segundo
+  bind con `EADDRINUSE`). `args.c`: el default de `socks_addr` pasa de
+  `"0.0.0.0"` a `NULL` ("todas") y la ayuda de `-l` lo dice.
+- Etapa 2: al salir, después de `selector_destroy`, `resolv_shutdown(5)`
+  espera hasta 5 s a los threads de resolución que sigan en `getaddrinfo`
+  (abandonados por timeout o por cierre). Sin esto el proceso podía terminar
+  con uno a mitad de la consulta y valgrind lo reportaba como "possibly
+  lost". Se eligió esperar con tope y no cancelarlos: ver AGENTS.md §5.
 - Salida normal (SIGTERM/SIGINT): el esqueleto hacía `err_msg = "closing"`
   al salir del loop, con lo que `finally` ejecutaba `perror("closing")`
   ("Interrupted system call") y retornaba 1 aun cuando todo había ido bien.
@@ -126,6 +148,7 @@ faltantes..."):
 ### main.c
 
 - Abre el socket pasivo de administración con `admin_passive_socket(-L, -P)`
+  (desde la Etapa 2, `passive_socket` en `passive.c`)
   (IPv4 o IPv6 literal con `inet_pton`, sin `getaddrinfo`) y lo registra en
   el mismo selector con `admin_passive_accept`. En `data` va un
   `struct admin_server` con las operaciones (`admin_ops`) y la credencial de
@@ -181,6 +204,44 @@ usuarios) y `auth.{c,h}` (parser RFC 1929, mismo patrón que `hello`).
 
 - `user()` valida que usuario y clave tengan de 1 a 255 bytes (límite de
   RFC 1929, también el del parser del admin). Vale para `-u` y `-a`.
+
+## Etapa 2 (IPv6, FQDN)
+
+Módulo nuevo `resolv.{h,c}` (getaddrinfo en un thread aparte). Cambios sobre
+código de la cátedra:
+
+### selector.c / selector.h
+
+- `selector_notify_block` recibe `data` (ver la sección `selector.c` arriba).
+
+### socks5nio.c
+
+- `request_process`: ATYP 04 conecta directo (antes respondía REP 08) y
+  ATYP 03 pasa al estado nuevo `RESOLV` (el hueco que el esqueleto dejaba
+  entre `REQUEST_READ` y `CONNECTING`). `RESOLV` lee al cliente igual que
+  `CONNECTING` (`early_client_read`, extraída de `connecting_read`) y vuelve
+  por `on_block_ready` cuando el thread avisa.
+- `socksv5_block`: antes delegaba siempre en `stm_handler_block`, que hace
+  `abort()` si el estado actual no tiene `on_block_ready`. Ahora descarta
+  los avisos que no son del job en curso (conexión fuera de `RESOLV` o sin
+  job), que pueden llegar si el `struct socks5` volvió del pool con el mismo
+  fd.
+- `socks5_destroy`: si la conexión se libera con una resolución pendiente,
+  la abandona (`resolv_abandon`).
+- `request_connect(key)` pasa a `origin_connect(selector, s)` +
+  `origin_try_connect` + `origin_next`: no depende del fd que disparó el
+  evento (se llama desde client_fd y desde origin_fd) y prueba la próxima
+  dirección del FQDN mientras el connect falle de entrada. Si `socket()`
+  falla el REP sale de `errno_to_rep` (antes siempre 01).
+- `connecting_write`: si el connect falla y quedan direcciones, desregistra
+  y cierra ese origin_fd y sigue con la próxima (consigna §3.4); antes
+  respondía el error de la primera.
+- `socksv5_sweep`: antes cerraba toda conexión con plazo vencido. Ahora, en
+  `RESOLV` y `CONNECTING` (plazo `connect_timeout`, clave nueva de
+  `config.c`), marca `timed_out` y entrega el evento del estado
+  (`socksv5_block` / `socksv5_write`), que lo atiende como un fallo: REP 04
+  o próxima dirección / REP 06. Sin esto un destino que no contesta el SYN
+  dejaba la conexión colgada lo que tarde el kernel (~2 min en Linux).
 
 ## Warnings corregidos (gcc 14.2, `-std=c11 -pedantic -Wall -Wextra`)
 

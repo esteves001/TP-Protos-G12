@@ -185,9 +185,16 @@ selector_select(fd_selector s);
 int
 selector_fd_set_nio(const int fd);
 
-/** notifica que un trabajo bloqueante terminó */
+/**
+ * notifica que un trabajo bloqueante terminó. Se puede llamar desde otro
+ * thread. En la próxima iteración el selector llama a `handle_block' del fd
+ * solo si el fd sigue registrado con el mismo `data' (el que tenía cuando se
+ * lanzó el trabajo): si mientras tanto se cerró y su número se reusó, el
+ * aviso se descarta en vez de llegarle a otro dueño.
+ */
 selector_status
 selector_notify_block(fd_selector s,
-                 const int   fd);
+                 const int   fd,
+                 void       *data);
 
 #endif

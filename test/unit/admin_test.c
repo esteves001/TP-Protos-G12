@@ -368,7 +368,8 @@ START_TEST (test_admin_config_multiline) {
     login();
     run("SET buffer_size 8192\r\n");
     run("SET linger_timeout 3\r\n");
-    ck_assert_str_eq("+OK\r\nbuffer_size 8192\r\nlinger_timeout 3\r\n.\r\n",
+    run("SET connect_timeout 7\r\n");
+    ck_assert_str_eq("+OK\r\nbuffer_size 8192\r\nlinger_timeout 3\r\nconnect_timeout 7\r\n.\r\n",
                      run("CONFIG\r\n"));
 }
 END_TEST

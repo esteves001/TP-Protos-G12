@@ -96,13 +96,6 @@ admin_session_pending(const struct admin_session *s);
 void
 admin_session_continue(struct admin_session *s, buffer *wb);
 
-/**
- * socket pasivo no bloqueante en `addr' (IPv4 o IPv6 literal) y `port'.
- * Retorna el fd, o -1 con errno seteado.
- */
-int
-admin_passive_socket(const char *addr, const unsigned short port);
-
 /** handle_read del socket pasivo. `key->data' es un struct admin_server */
 void
 admin_passive_accept(struct selector_key *key);

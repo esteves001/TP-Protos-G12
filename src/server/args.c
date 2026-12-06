@@ -60,20 +60,22 @@ version(void)
 static void
 usage(const char* progname, const int status)
 {
-    fprintf(stderr,
-            "Usage: %s [OPTION]...\n"
-            "\n"
-            "   -h               Imprime la ayuda y termina.\n"
-            "   -a <name>:<pass> Credencial del servicio de management.\n"
-            "   -l <SOCKS addr>  Dirección donde servirá el proxy SOCKS.\n"
-            "   -L <conf  addr>  Dirección donde servirá el servicio de management.\n"
-            "   -p <SOCKS port>  Puerto entrante conexiones SOCKS.\n"
-            "   -P <conf port>   Puerto entrante conexiones configuracion\n"
-            "   -u <name>:<pass> Usuario y contraseña de usuario que puede usar el proxy. Hasta 10.\n"
-            "   -v               Imprime información sobre la versión y termina.\n"
+    fprintf(
+        stderr,
+        "Usage: %s [OPTION]...\n"
+        "\n"
+        "   -h               Imprime la ayuda y termina.\n"
+        "   -a <name>:<pass> Credencial del servicio de management.\n"
+        "   -l <SOCKS addr>  Dirección (IPv4 o IPv6) donde servirá el proxy SOCKS.\n"
+        "                    Por defecto todas: 0.0.0.0 y ::.\n"
+        "   -L <conf  addr>  Dirección donde servirá el servicio de management.\n"
+        "   -p <SOCKS port>  Puerto entrante conexiones SOCKS.\n"
+        "   -P <conf port>   Puerto entrante conexiones configuracion\n"
+        "   -u <name>:<pass> Usuario y contraseña de usuario que puede usar el proxy. Hasta 10.\n"
+        "   -v               Imprime información sobre la versión y termina.\n"
 
-            "\n",
-            progname);
+        "\n",
+        progname);
     exit(status);
 }
 
@@ -82,7 +84,7 @@ parse_args(const int argc, char** argv, struct socks5args* args)
 {
     memset(args, 0, sizeof(*args)); // sobre todo para setear en null los punteros de users
 
-    args->socks_addr = "0.0.0.0";
+    args->socks_addr = NULL; // sin -l: 0.0.0.0 y :: (main.c)
     args->socks_port = 1080;
 
     args->mng_addr = "127.0.0.1";

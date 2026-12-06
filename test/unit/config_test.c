@@ -14,6 +14,20 @@ START_TEST (test_config_default_linger_timeout) {
 }
 END_TEST
 
+START_TEST(test_config_default_connect_timeout) {
+    ck_assert_uint_eq(10, config_get(CONFIG_CONNECT_TIMEOUT));
+}
+END_TEST
+
+START_TEST(test_config_connect_timeout_range) {
+    ck_assert_int_eq(CONFIG_OUT_OF_RANGE, config_set("connect_timeout", "0"));
+    ck_assert_int_eq(CONFIG_OUT_OF_RANGE, config_set("connect_timeout", "61"));
+    ck_assert_int_eq(CONFIG_OK, config_set("connect_timeout", "60"));
+    ck_assert_uint_eq(60, config_get(CONFIG_CONNECT_TIMEOUT));
+    ck_assert_int_eq(CONFIG_OK, config_set("connect_timeout", "10"));
+}
+END_TEST
+
 START_TEST (test_config_set_ok) {
     ck_assert_int_eq(CONFIG_OK, config_set("buffer_size", "8192"));
 }
@@ -84,13 +98,15 @@ START_TEST (test_config_key_case_sensitive) {
 END_TEST
 
 START_TEST (test_config_entries_names) {
-    const char   *names[2];
+    const char   *names[3];
     unsigned long value;
 
     config_entry(0, &names[0], &value);
     config_entry(1, &names[1], &value);
+    config_entry(2, &names[2], &value);
     ck_assert_str_eq("buffer_size", names[0]);
     ck_assert_str_eq("linger_timeout", names[1]);
+    ck_assert_str_eq("connect_timeout", names[2]);
 }
 END_TEST
 
@@ -98,7 +114,7 @@ START_TEST (test_config_entries_end) {
     const char   *name;
     unsigned long value;
 
-    ck_assert(!config_entry(2, &name, &value));
+    ck_assert(!config_entry(3, &name, &value));
 }
 END_TEST
 
@@ -119,6 +135,8 @@ suite(void) {
 
     tcase_add_test(tc, test_config_default_buffer_size);
     tcase_add_test(tc, test_config_default_linger_timeout);
+    tcase_add_test(tc, test_config_default_connect_timeout);
+    tcase_add_test(tc, test_config_connect_timeout_range);
     tcase_add_test(tc, test_config_set_ok);
     tcase_add_test(tc, test_config_set_applies);
     tcase_add_test(tc, test_config_set_min);

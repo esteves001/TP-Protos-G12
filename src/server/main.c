@@ -30,6 +30,18 @@
 #include "socks5nio.h"
 #include "admin.h"
 #include "users.h"
+#include "passive.h"
+#include "resolv.h"
+
+#define N(x) (sizeof(x) / sizeof((x)[0]))
+
+/**
+ * cuánto espera el apagado a los threads de resolución que sigan en
+ * getaddrinfo (ver resolv_shutdown). Decisión de la etapa 2: esperar con
+ * tope en vez de cancelarlos; en el peor caso (un DNS que no contesta) el
+ * SIGTERM tarda esto de más.
+ */
+#define RESOLV_SHUTDOWN_SECONDS 5
 
 static bool done = false;
 
@@ -67,40 +79,32 @@ main(const int argc, char **argv) {
     selector_status   ss      = SELECTOR_SUCCESS;
     fd_selector selector      = NULL;
     int         admin_fd      = -1;
+    // sockets pasivos SOCKS: uno con -l, o 0.0.0.0 y :: sin -l
+    int         servers[2]      = {-1, -1};
+    const char *server_addrs[2] = {args.socks_addr, NULL};
 
-    // TODO(etapa-2): escuchar IPv6 (-l con dirección IPv6 / dual stack).
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family      = AF_INET;
-    addr.sin_port        = htons(args.socks_port);
-    if(1 != inet_pton(AF_INET, args.socks_addr, &addr.sin_addr)) {
-        fprintf(stderr, "invalid IPv4 SOCKS address: %s\n", args.socks_addr);
-        return 1;
+    if (args.socks_addr == NULL) {
+        server_addrs[0] = "0.0.0.0";
+        server_addrs[1] = "::";
+    }
+    for (unsigned i = 0; i < N(servers) && server_addrs[i] != NULL; i++) {
+        servers[i] = passive_socket(server_addrs[i], args.socks_port);
+        if (servers[i] < 0) {
+            if (i > 0 && (EAFNOSUPPORT == errno || EADDRNOTAVAIL == errno)) {
+                // host sin IPv6: alcanza con IPv4
+                fprintf(stderr, "sin IPv6 (%s): SOCKS solo en IPv4\n", strerror(errno));
+                continue;
+            }
+            err_msg = (EINVAL == errno) ? "invalid SOCKS address (IPv4 or IPv6 literal)"
+                                        : "unable to open SOCKS socket";
+            goto finally;
+        }
+        fprintf(stdout, "Listening on TCP %s%s%s:%u\n", strchr(server_addrs[i], ':') ? "[" : "",
+                server_addrs[i], strchr(server_addrs[i], ':') ? "]" : "",
+                (unsigned)args.socks_port);
     }
 
-    const int server = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if(server < 0) {
-        err_msg = "unable to create socket";
-        goto finally;
-    }
-
-    fprintf(stdout, "Listening on TCP %s:%u\n", args.socks_addr,
-            (unsigned) args.socks_port);
-
-    // man 7 ip. no importa reportar nada si falla.
-    setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &(int){ 1 }, sizeof(int));
-
-    if(bind(server, (struct sockaddr*) &addr, sizeof(addr)) < 0) {
-        err_msg = "unable to bind socket";
-        goto finally;
-    }
-
-    if (listen(server, 128) < 0) {
-        err_msg = "unable to listen";
-        goto finally;
-    }
-
-    admin_fd = admin_passive_socket(args.mng_addr, args.mng_port);
+    admin_fd = passive_socket(args.mng_addr, args.mng_port);
     if(admin_fd < 0) {
         err_msg = "unable to open management socket";
         goto finally;
@@ -118,10 +122,6 @@ main(const int argc, char **argv) {
     // un peer que cierra mientras escribimos no debe matar el proceso
     signal(SIGPIPE, SIG_IGN);
 
-    if(selector_fd_set_nio(server) == -1) {
-        err_msg = "getting server socket flags";
-        goto finally;
-    }
     const struct selector_init conf = {
         .signal = SIGALRM,
         // 1 s (el esqueleto usaba 10): aunque no haya actividad, el loop
@@ -147,11 +147,15 @@ main(const int argc, char **argv) {
         .handle_write      = NULL,
         .handle_close      = NULL, // nada que liberar
     };
-    ss = selector_register(selector, server, &socksv5,
-                                              OP_READ, NULL);
-    if(ss != SELECTOR_SUCCESS) {
-        err_msg = "registering fd";
-        goto finally;
+    for (unsigned i = 0; i < N(servers); i++) {
+        if (servers[i] < 0) {
+            continue;
+        }
+        ss = selector_register(selector, servers[i], &socksv5, OP_READ, NULL);
+        if (ss != SELECTOR_SUCCESS) {
+            err_msg = "registering fd";
+            goto finally;
+        }
     }
     static const struct admin_ops admin_ops = {
         .user_add    = users_add,
@@ -199,14 +203,21 @@ finally:
         ret = 1;
     }
     if(selector != NULL) {
+        // libera las conexiones; las que estaban resolviendo abandonan su job
         selector_destroy(selector);
     }
     selector_close();
+    if (!resolv_shutdown(RESOLV_SHUTDOWN_SECONDS)) {
+        fprintf(stderr, "resoluciones de nombres en curso tras %d s: se sale igual\n",
+                RESOLV_SHUTDOWN_SECONDS);
+    }
 
     socksv5_pool_destroy();
 
-    if(server >= 0) {
-        close(server);
+    for (unsigned i = 0; i < N(servers); i++) {
+        if (servers[i] >= 0) {
+            close(servers[i]);
+        }
     }
     if(admin_fd >= 0) {
         close(admin_fd);

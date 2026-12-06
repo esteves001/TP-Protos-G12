@@ -498,7 +498,9 @@ handle_block_notifications(fd_selector s) {
     while (j != NULL) {
 
         struct item* item = s->fds + j->fd;
-        if (ITEM_USED(item)) {
+        // el fd pudo cerrarse y reusarse mientras corría el trabajo: solo se
+        // avisa si sigue registrado con el mismo data que pidió el trabajo.
+        if (ITEM_USED(item) && item->data == j->data) {
             key.fd = item->fd;
             key.data = item->data;
             item->handler->handle_block(&key);
@@ -515,7 +517,8 @@ handle_block_notifications(fd_selector s) {
 
 selector_status
 selector_notify_block(fd_selector  s,
-                 const int    fd) {
+                 const int    fd,
+                 void        *data) {
     selector_status ret = SELECTOR_SUCCESS;
 
     // TODO(juan): usar un pool
@@ -524,8 +527,9 @@ selector_notify_block(fd_selector  s,
         ret = SELECTOR_ENOMEM;
         goto finally;
     }
-    job->s  = s;
-    job->fd = fd;
+    job->s    = s;
+    job->fd   = fd;
+    job->data = data;
 
     // encolamos en el selector los resultados
     pthread_mutex_lock(&s->resolution_mutex);

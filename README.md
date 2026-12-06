@@ -20,7 +20,7 @@ Flags: `-std=c11 -pedantic -Wall -Wextra -D_POSIX_C_SOURCE=200809L`. Compila sin
 Las dependencias entre `.c` y headers se generan solas (`-MMD -MP`).
 
 Dependencias (Ubuntu): `build-essential git valgrind check pkg-config curl netcat-openbsd iperf3 xxd python3`
-(`python3` solo lo usan `test/e2e/etapa1.sh`, `test/e2e/etapa3.sh` y `test/e2e/etapa5.sh`).
+(`python3` solo lo usan `test/e2e/etapa1.sh`, `test/e2e/etapa2.sh`, `test/e2e/etapa3.sh` y `test/e2e/etapa5.sh`).
 Target: Linux. macOS no es target.
 
 ## Verificar
@@ -31,6 +31,7 @@ make test                                   # tests unitarios (admin, admin_pars
 test/e2e/smoke.sh bin/socks5d 1080              # humo: hello 05 01 00 → 05 00; 05 01 02 → 05 FF; SIGTERM → exit 0
 test/e2e/smoke.sh bin/socks5d 1080 "valgrind --leak-check=full --error-exitcode=1"
 test/e2e/etapa1.sh bin/socks5d 1080 [valgrind]  # proxy contra un origin local (python3 -m http.server)
+test/e2e/etapa2.sh bin/socks5d 1080 [valgrind]  # destinos IPv6 y FQDN (origin en ::1 y 127.0.0.1); necesita loopback IPv6
 test/e2e/etapa3.sh bin/socks5d 1080 [valgrind]  # autenticación usuario/contraseña (-u juan:1234) y usuarios en caliente
 test/e2e/etapa5.sh bin/socks5d 1080 [valgrind]  # protocolo de admin en :8080 (puerto + 7000) y bin/client
 make clean && make debug && make test       # tests unitarios con ASan/UBSan; después los scripts de nuevo
@@ -47,7 +48,7 @@ Opciones de `socks5d`:
 
 | Opción | Qué hace | Default |
 |---|---|---|
-| `-l <dirección>` | dirección del proxy SOCKS | `0.0.0.0` |
+| `-l <dirección>` | dirección del proxy SOCKS (IPv4 o IPv6 literal) | `0.0.0.0` y `::` |
 | `-p <puerto>` | puerto del proxy SOCKS | `1080` |
 | `-L <dirección>` | dirección del servicio de administración (IPv4 o IPv6 literal) | `127.0.0.1` |
 | `-P <puerto>` | puerto del servicio de administración | `8080` |
@@ -62,9 +63,10 @@ que el servidor. Imprime los datos en stdout y los errores en stderr. Sale con 0
 `+OK`, 1 si respondió `-ERR` y 2 ante un error de uso o de conexión.
 
 ```sh
-./bin/client -a admin:secreto config                  # buffer_size 4096 / linger_timeout 5
+./bin/client -a admin:secreto config                  # buffer_size 4096 / linger_timeout 5 / connect_timeout 10
 ./bin/client -a admin:secreto set buffer_size 8192    # tamaño de buffer de las conexiones nuevas
 ./bin/client -a admin:secreto set linger_timeout 3    # segundos de espera tras un reply de error (1-9)
+./bin/client -a admin:secreto set connect_timeout 5   # segundos para resolver y por intento de connect (1-60)
 ./bin/client -a admin:secreto stats                   # métricas
 ./bin/client -a admin:secreto users                   # usuarios del proxy
 ./bin/client -a admin:secreto adduser juan 1234
@@ -92,7 +94,7 @@ curl --socks5 127.0.0.1:1080 http://1.1.1.1                           # IP direc
 | Headers, con las mismas carpetas que `src/` | `include/<subsistema>/` |
 | Cliente del protocolo de admin | `client/` |
 | Tests libcheck | `test/unit/` |
-| Pruebas de punta a punta (`smoke.sh`, `etapa1.sh`, `etapa3.sh`, `etapa5.sh`) | `test/e2e/` |
+| Pruebas de punta a punta (`smoke.sh`, `etapa1.sh`, `etapa2.sh`, `etapa3.sh`, `etapa5.sh`) | `test/e2e/` |
 | Cambios hechos al esqueleto de la cátedra | `docs/cambios-esqueleto.md` |
 | Especificación protocolo de admin | `docs/protocolo-admin.txt` |
 | Informe | `docs/informe.pdf` |

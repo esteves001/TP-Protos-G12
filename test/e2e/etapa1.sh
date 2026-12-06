@@ -26,7 +26,7 @@
 #      con half-close del cliente
 #   9. hello + request + HTTP en una sola escritura (pipelining)
 #  10. CMD BIND -> REP 07
-#  11. ATYP FQDN -> REP 08 (hasta la etapa 2)
+#  11. ATYP desconocido (05) -> REP 08
 #  12. NCONC curl simultáneos
 #  13. http://1.1.1.1 por el proxy, si hay salida a internet
 #  14. clientes que se van (RST) mientras se conecta a una IP que no
@@ -234,11 +234,12 @@ got=$(printf "\x05\x01\x00\x05\x02\x00\x01\x7f\x00\x00\x01$(port_bytes "$ORIGIN_
 [ "$got" = "05000507000100000000""0000" ] && ok "CMD BIND -> REP 07" \
     || bad "CMD BIND: llegó '$got'"
 
-# ---------------------------------------------------------------- 11. FQDN
-got=$(printf "\x05\x01\x00\x05\x01\x00\x03\x09localhost$(port_bytes "$ORIGIN_PORT")" \
+# ---------------------------------------------------------------- 11. ATYP desconocido
+# FQDN e IPv6 se prueban en etapa2.sh
+got=$(printf "\x05\x01\x00\x05\x01\x00\x05\x7f\x00\x00\x01$(port_bytes "$ORIGIN_PORT")" \
       | nc -w 5 127.0.0.1 "$PORT" | hex)
-[ "$got" = "05000508000100000000""0000" ] && ok "ATYP FQDN -> REP 08 (hasta etapa 2)" \
-    || bad "ATYP FQDN: llegó '$got'"
+[ "$got" = "05000508000100000000""0000" ] && ok "ATYP desconocido (05) -> REP 08" \
+    || bad "ATYP desconocido: llegó '$got'"
 
 # ---------------------------------------------------------------- 12. concurrentes
 pids=()

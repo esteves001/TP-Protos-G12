@@ -3,6 +3,7 @@
  *             del reply (RFC 1928 §6)
  */
 #include <errno.h>
+#include <netdb.h> // EAI_*
 #include <stdio.h>
 #include <stdlib.h>  // abort
 #include <string.h>  // memset, memcpy
@@ -210,6 +211,8 @@ errno_to_rep(const int e) {
         case 0:
             return SOCKS5_REP_SUCCEEDED;
         case ENETUNREACH:
+        case ENETDOWN:
+        case EAFNOSUPPORT: // socket(AF_INET6) en un host sin IPv6
             return SOCKS5_REP_NETWORK_UNREACHABLE;
         case EHOSTUNREACH:
             return SOCKS5_REP_HOST_UNREACHABLE;
@@ -217,6 +220,27 @@ errno_to_rep(const int e) {
             return SOCKS5_REP_CONNECTION_REFUSED;
         case ETIMEDOUT:
             return SOCKS5_REP_TTL_EXPIRED;
+        default:
+            return SOCKS5_REP_GENERAL_FAILURE;
+    }
+}
+
+enum socks5_rep gai_error_to_rep(const int gai_error, const int saved_errno) {
+    switch (gai_error) {
+        case 0:
+            return SOCKS5_REP_SUCCEEDED;
+        case EAI_NONAME: // el nombre no existe
+        case EAI_FAIL:   // falla no recuperable del DNS
+        case EAI_AGAIN:  // falla temporal del DNS (no se reintenta)
+#ifdef EAI_NODATA        // GNU: el nombre existe pero no tiene IPs
+        case EAI_NODATA:
+#endif
+#ifdef EAI_ADDRFAMILY // GNU: no tiene IPs de la familia pedida
+        case EAI_ADDRFAMILY:
+#endif
+            return SOCKS5_REP_HOST_UNREACHABLE;
+        case EAI_SYSTEM:
+            return errno_to_rep(saved_errno);
         default:
             return SOCKS5_REP_GENERAL_FAILURE;
     }
