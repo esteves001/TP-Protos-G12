@@ -93,15 +93,24 @@ Tabla de contenidos
 
    El servidor PUEDE atender varias conexiones de administración a la
    vez.  Cada una tiene su propia sesión y su propio estado de
-   autenticación.
+   autenticación.  Este servidor atiende hasta 8 a la vez: a una
+   conexión más le envía, en lugar del saludo,
+
+      -ERR 429 demasiadas sesiones de administracion
+
+   y la cierra.
 
    Al establecerse la conexión, el servidor envía un saludo:
 
       +OK socks5d admin v1
 
    La sesión termina cuando el cliente envía QUIT, cuando cierra la
-   conexión, cuando falla la autenticación tres veces (sección 4) o ante
-   un error de entrada/salida.
+   conexión, cuando falla la autenticación tres veces (sección 4), ante
+   un error de entrada/salida o por inactividad.  Inactividad: una sesión
+   sin autenticar se cierra a los idle_timeout segundos (sección 6.5) de
+   establecida la conexión, mande lo que mande el cliente; una sesión
+   autenticada se cierra si pasan idle_timeout segundos sin que el
+   cliente mande nada.  El servidor cierra sin enviar nada.
 
 4.  Autenticación
 
@@ -297,6 +306,15 @@ Tabla de contenidos
       vez por segundo y se aplica a los plazos que se fijen después del
       cambio.
 
+   idle_timeout
+      Segundos de inactividad tolerados.  Una conexión SOCKS tiene ese
+      plazo desde que se acepta para completar la negociación (saludo,
+      autenticación y pedido); el plazo no se renueva con cada byte.  Ya
+      establecido el túnel, se cierra si pasan esos segundos sin que
+      viaje ningún byte en ninguna dirección.  También rige las sesiones
+      de este protocolo (sección 3).  Rango 1 a 3600.  Valor inicial 120.  Se revisa una vez por
+      segundo y se aplica a los plazos que se fijen después del cambio.
+
    Versiones futuras PUEDEN agregar claves.  Los clientes DEBEN ignorar
    las que no conocen al leer CONFIG.
 
@@ -330,6 +348,7 @@ Tabla de contenidos
    409     el usuario ya existe
    413     la línea supera los 512 bytes
    422     el valor es inválido o está fuera de rango
+   429     hay demasiadas sesiones de administración abiertas
    503     la operación no está disponible en este servidor
    507     la tabla de usuarios está llena
 
@@ -352,6 +371,7 @@ Tabla de contenidos
       S: buffer_size 4096
       S: linger_timeout 5
       S: connect_timeout 10
+      S: idle_timeout 120
       S: .
       C: SET buffer_size 8192
       S: +OK
@@ -399,6 +419,7 @@ Tabla de contenidos
       buffer_size 4096
       linger_timeout 5
       connect_timeout 10
+      idle_timeout 120
       $ bin/client -a admin:secreto set buffer_size 70000
       -ERR 422 valor invalido o fuera de rango
       $ echo $?
@@ -419,6 +440,12 @@ Tabla de contenidos
    servidor la cierre.  Esto frena los intentos dentro de una conexión,
    pero no limita la cantidad de conexiones: un atacante puede abrir
    conexiones nuevas.
+
+   Las sesiones simultáneas están limitadas (sección 3) y una sesión sin
+   autenticar dura como mucho idle_timeout segundos, aunque el cliente
+   siga mandando: abrir conexiones sin autenticarse no agota los
+   descriptores del servidor.  A cambio, quien ocupe las 8 sesiones deja
+   afuera al administrador hasta que venzan.
 
    Cada conexión usa memoria acotada (dos buffers de 512 bytes y el
    estado del parser), y una línea demasiado larga se descarta sin

@@ -1,10 +1,33 @@
 #include <stdlib.h>
 #include <check.h>
+#include <time.h>
 
 #define INITIAL_SIZE ((size_t) 1024)
 
 // para poder testear las funciones estaticas
 #include "selector.c"
+
+/**
+ * límite de fds con el que corren los tests que dependen de él. El máximo
+ * del selector sale de RLIMIT_NOFILE (con poll ya no es FD_SETSIZE), que
+ * varía según la máquina: 1024 en una terminal, 524288 en la VM, a veces
+ * RLIM_INFINITY en un contenedor. Los tests que registran el fd máximo
+ * alocan un item por fd, así que lo fijan a un valor conocido (> 1024,
+ * para ejercitar lo que select no podía). Bajar el límite blando siempre
+ * se puede; si el duro es menor, se usa el duro.
+ */
+#define TEST_NOFILE ((rlim_t) 4096)
+
+static void
+fix_nofile(void) {
+    struct rlimit rl;
+    ck_assert_int_eq(0, getrlimit(RLIMIT_NOFILE, &rl));
+    rl.rlim_cur = TEST_NOFILE;
+    if(rl.rlim_max != RLIM_INFINITY && rl.rlim_max < rl.rlim_cur) {
+        rl.rlim_cur = rl.rlim_max;
+    }
+    ck_assert_int_eq(0, setrlimit(RLIMIT_NOFILE, &rl));
+}
 
 START_TEST (test_selector_error) {
     const selector_status data[] = {
@@ -22,6 +45,7 @@ START_TEST (test_selector_error) {
 END_TEST
 
 START_TEST (test_next_capacity) {
+    fix_nofile();
     const size_t data[] = {
          0,  1,
          1,  2,
@@ -43,6 +67,7 @@ START_TEST (test_next_capacity) {
 END_TEST
 
 START_TEST (test_ensure_capacity) {
+    fix_nofile();
     fd_selector s = selector_new(0);
     for(size_t i = 0; i < s->fd_size; i++) {
         ck_assert_int_eq(FD_UNUSED, s->fds[i].fd);
@@ -67,7 +92,12 @@ START_TEST (test_ensure_capacity) {
 
     selector_destroy(s);
 
-    ck_assert_ptr_null(selector_new(ITEMS_MAX_SIZE + 1));
+    // con select pedir más que el máximo daba NULL; ahora el tamaño inicial
+    // es una sugerencia que se recorta al máximo (RLIMIT_NOFILE).
+    s = selector_new(ITEMS_MAX_SIZE + 1);
+    ck_assert_ptr_nonnull(s);
+    ck_assert_uint_le(s->fd_size, ITEMS_MAX_SIZE + 1);
+    selector_destroy(s);
 }
 END_TEST
 
@@ -78,13 +108,14 @@ static void
 destroy_callback(struct selector_key *key) {
     ck_assert_ptr_nonnull(key->s);
     ck_assert_int_ge(key->fd, 0);
-    ck_assert_int_lt(key->fd, ITEMS_MAX_SIZE);
+    ck_assert_int_lt(key->fd, (int) ITEMS_MAX_SIZE);
 
     ck_assert_ptr_eq(data_mark, key->data);
     destroy_count++;
 }
 
 START_TEST (test_selector_register_fd) {
+    fix_nofile();
     destroy_count = 0;
     fd_selector s = selector_new(INITIAL_SIZE);
     ck_assert_ptr_nonnull(s);
@@ -114,6 +145,7 @@ START_TEST (test_selector_register_fd) {
 END_TEST
 
 START_TEST (test_selector_register_unregister_register) {
+    fix_nofile();
     destroy_count = 0;
     fd_selector s = selector_new(INITIAL_SIZE);
     ck_assert_ptr_nonnull(s);
@@ -202,12 +234,11 @@ START_TEST (test_selector_unregister_clears_pending) {
                       selector_register(s, reuse_victim, &victim_h,
                                         OP_READ | OP_WRITE, NULL));
 
-    // lo que habría devuelto pselect: ambos listos
-    FD_ZERO(&s->slave_r);
-    FD_ZERO(&s->slave_w);
-    FD_SET(closer,       &s->slave_r);
-    FD_SET(reuse_victim, &s->slave_r);
-    FD_SET(reuse_victim, &s->slave_w);
+    // lo que habría devuelto poll: ambos listos (con select eran
+    // FD_SET sobre slave_r/slave_w)
+    pollfd_build(s);
+    s->pfds[s->fds[closer].pidx].revents       = POLLIN;
+    s->pfds[s->fds[reuse_victim].pidx].revents = POLLIN | POLLOUT;
 
     handle_iteration(s);
     ck_assert_uint_eq(0, reuse_new_owner_calls);
@@ -218,8 +249,7 @@ END_TEST
 
 /*
  * Avisos de trabajos bloqueantes (selector_notify_block). El test llama a
- * notify desde el mismo thread: con conf.signal == 0 (no se llamó a
- * selector_init) el pthread_kill solo verifica que el thread exista.
+ * notify desde el mismo thread: el byte queda en el self-pipe.
  */
 static unsigned block_calls = 0;
 static void    *block_data  = NULL;
@@ -242,7 +272,6 @@ START_TEST(test_selector_notify_block) {
     block_data    = NULL;
     fd_selector s = selector_new(INITIAL_SIZE);
     ck_assert_ptr_nonnull(s);
-    s->selector_thread = pthread_self();
 
     const int fd = 10;
     ck_assert_uint_eq(SELECTOR_SUCCESS, selector_register(s, fd, &block_h, OP_NOOP, block_owner));
@@ -265,7 +294,6 @@ START_TEST(test_selector_notify_block_reused_fd) {
     block_calls   = 0;
     fd_selector s = selector_new(INITIAL_SIZE);
     ck_assert_ptr_nonnull(s);
-    s->selector_thread = pthread_self();
 
     const int fd = 10;
     ck_assert_uint_eq(SELECTOR_SUCCESS, selector_register(s, fd, &block_h, OP_NOOP, block_owner));
@@ -287,7 +315,6 @@ START_TEST(test_selector_notify_block_unregistered_fd) {
     block_calls   = 0;
     fd_selector s = selector_new(INITIAL_SIZE);
     ck_assert_ptr_nonnull(s);
-    s->selector_thread = pthread_self();
 
     const int fd = 10;
     ck_assert_uint_eq(SELECTOR_SUCCESS, selector_register(s, fd, &block_h, OP_NOOP, block_owner));
@@ -315,6 +342,10 @@ END_TEST
  *
  * A diferencia de los tests anteriores, este NO asigna selector_thread a
  * mano: con el código viejo muere por la señal.
+ *
+ * Etapa 6: el aviso ya no es por señal sino por self-pipe y el campo
+ * selector_thread no existe más; el check queda como prueba de que un aviso
+ * anterior al primer select se entrega (el byte espera en el pipe).
  */
 START_TEST(test_selector_notify_block_before_first_select) {
     block_calls   = 0;
@@ -330,6 +361,199 @@ START_TEST(test_selector_notify_block_before_first_select) {
     ck_assert_uint_eq(1, block_calls);
     ck_assert_ptr_eq(block_owner, block_data);
 
+    selector_destroy(s);
+}
+END_TEST
+
+/*
+ * fd > 1024 (FD_SETSIZE). Con select no se podía registrar (INVALID_FD lo
+ * rechazaba) y, si se hubiera podido, FD_SET escribía fuera del fd_set.
+ * Con 500 clientes el servidor usa ~1006 fds: un poco más y se llega.
+ * Este check pasa un pipe real a un número > 1024 y verifica que poll lo
+ * despacha.
+ */
+static unsigned high_reads = 0;
+static int      high_fd_seen = -1;
+
+static void
+high_read(struct selector_key *key) {
+    high_reads++;
+    high_fd_seen = key->fd;
+    char c;
+    ck_assert_int_eq(1, read(key->fd, &c, 1));
+}
+
+START_TEST (test_selector_fd_above_fd_setsize) {
+    fix_nofile();
+    high_reads   = 0;
+    high_fd_seen = -1;
+    const struct selector_init conf = {
+        .select_timeout = { .tv_sec = 1 },
+    };
+    ck_assert_int_eq(SELECTOR_SUCCESS, selector_init(&conf));
+    fd_selector s = selector_new(INITIAL_SIZE);
+    ck_assert_ptr_nonnull(s);
+
+    int p[2];
+    ck_assert_int_eq(0, pipe(p));
+    // hace falta un límite de fds > 1500. fix_nofile lo sube a 4096 si el
+    // límite duro lo permite; valgrind, en cambio, fija al arrancar cuántos
+    // fds ve el programa y no deja subirlo después: correrlo con
+    // `ulimit -Sn 4096' (AGENTS.md §4, paso 9).
+    const int high = 1500;
+    ck_assert_msg(high == dup2(p[0], high),
+                  "dup2 a %d: %s (¿límite de fds < %d? ulimit -Sn 4096)",
+                  high, strerror(errno), high + 1);
+    close(p[0]);
+
+    const struct fd_handler h = { .handle_read = high_read };
+    ck_assert_uint_eq(SELECTOR_SUCCESS,
+                      selector_register(s, high, &h, OP_READ, NULL));
+    ck_assert_uint_gt(s->fd_size, (size_t) high);
+    ck_assert_int_eq(high, s->max_fd);
+
+    ck_assert_int_eq(1, write(p[1], "x", 1));
+    ck_assert_uint_eq(SELECTOR_SUCCESS, selector_select(s));
+    ck_assert_uint_eq(1, high_reads);
+    ck_assert_int_eq(high, high_fd_seen);
+
+    // sin interés no despacha (y no queda en un loop por POLLHUP)
+    ck_assert_uint_eq(SELECTOR_SUCCESS, selector_set_interest(s, high, OP_NOOP));
+    close(p[1]);
+    ck_assert_uint_eq(SELECTOR_SUCCESS, selector_select(s));
+    ck_assert_uint_eq(1, high_reads);
+
+    ck_assert_uint_eq(SELECTOR_SUCCESS, selector_unregister_fd(s, high));
+    close(high);
+    selector_destroy(s);
+}
+END_TEST
+
+/*
+ * Regresión (de este mismo cambio, no del esqueleto): con el self-pipe en
+ * una entrada extra de un arreglo indexado por fd, poll recibía
+ * nfds = max_fd + 2, y si el último fd posible (RLIMIT_NOFILE - 1) estaba
+ * registrado eso superaba RLIMIT_NOFILE: poll fallaba con EINVAL y el
+ * servidor terminaba ("serving: Invalid argument") justo al quedarse sin
+ * fds. Se usa el límite que ve el proceso (bajo valgrind es menor).
+ */
+START_TEST (test_selector_select_with_last_fd) {
+    fix_nofile();
+    high_reads   = 0;
+    const struct selector_init conf = {
+        .select_timeout = { .tv_sec = 1 },
+    };
+    ck_assert_int_eq(SELECTOR_SUCCESS, selector_init(&conf));
+    fd_selector s = selector_new(INITIAL_SIZE);
+    ck_assert_ptr_nonnull(s);
+
+    struct rlimit rl;
+    ck_assert_int_eq(0, getrlimit(RLIMIT_NOFILE, &rl));
+    const int last = (int) rl.rlim_cur - 1;
+    int p[2];
+    ck_assert_int_eq(0, pipe(p));
+    ck_assert_int_eq(last, dup2(p[0], last));
+    close(p[0]);
+
+    const struct fd_handler h = { .handle_read = high_read };
+    ck_assert_uint_eq(SELECTOR_SUCCESS,
+                      selector_register(s, last, &h, OP_READ, NULL));
+    ck_assert_int_eq(1, write(p[1], "x", 1));
+    ck_assert_uint_eq(SELECTOR_SUCCESS, selector_select(s));
+    ck_assert_uint_eq(1, high_reads);
+
+    ck_assert_uint_eq(SELECTOR_SUCCESS, selector_unregister_fd(s, last));
+    close(last);
+    close(p[1]);
+    selector_destroy(s);
+}
+END_TEST
+
+/*
+ * Regresión: selector_register solo agrandaba el arreglo si fd > fd_size,
+ * así que un fd igual a fd_size escribía un item fuera del arreglo. Con
+ * select no se llegaba (fd_size = FD_SETSIZE + 1 y INVALID_FD cortaba en
+ * FD_SETSIZE); sin ese techo, sí.
+ */
+START_TEST (test_selector_register_fd_equal_to_capacity) {
+    fix_nofile();
+    fd_selector s = selector_new(0);
+    ck_assert_ptr_nonnull(s);
+    const int fd = (int) s->fd_size;
+    const struct fd_handler h = { .handle_read = NULL };
+
+    ck_assert_uint_eq(SELECTOR_SUCCESS, selector_register(s, fd, &h, OP_NOOP, NULL));
+    ck_assert_uint_gt(s->fd_size, (size_t) fd);
+    ck_assert_int_eq(fd, s->fds[fd].fd);
+
+    selector_destroy(s);
+}
+END_TEST
+
+/** fds más allá de la capacidad o del límite: error, sin tocar memoria */
+START_TEST (test_selector_fd_out_of_range) {
+    fix_nofile();
+    fd_selector s = selector_new(0);
+    ck_assert_ptr_nonnull(s);
+    const struct fd_handler h = { .handle_read = NULL };
+    const int beyond = (int) s->fd_size + 100;
+
+    ck_assert_uint_eq(SELECTOR_IARGS, selector_unregister_fd(s, beyond));
+    ck_assert_uint_eq(SELECTOR_IARGS, selector_set_interest(s, beyond, OP_READ));
+    ck_assert_uint_eq(SELECTOR_MAXFD,
+                      selector_register(s, (int) TEST_NOFILE, &h, OP_NOOP, NULL));
+
+    selector_destroy(s);
+}
+END_TEST
+
+/*
+ * Self-pipe: un aviso desde otro thread despierta la espera del selector
+ * enseguida, aunque el timeout sea largo (10 s). Con la señal + poll del
+ * paso intermedio, un aviso que caía justo antes de entrar a la espera se
+ * atendía recién al vencer el timeout.
+ */
+struct notifier_args {
+    fd_selector s;
+    int         fd;
+};
+
+static void *
+notifier(void *arg) {
+    struct notifier_args *a = arg;
+    struct timespec ms50 = { .tv_nsec = 50 * 1000 * 1000 };
+    nanosleep(&ms50, NULL); // que el selector ya esté esperando
+    selector_notify_block(a->s, a->fd, block_owner);
+    return NULL;
+}
+
+START_TEST(test_selector_notify_block_wakes_select) {
+    block_calls   = 0;
+    block_data    = NULL;
+    const struct selector_init conf = {
+        .select_timeout = { .tv_sec = 10 },
+    };
+    ck_assert_int_eq(SELECTOR_SUCCESS, selector_init(&conf));
+    fd_selector s = selector_new(INITIAL_SIZE);
+    ck_assert_ptr_nonnull(s);
+
+    const int fd = 10;
+    ck_assert_uint_eq(SELECTOR_SUCCESS, selector_register(s, fd, &block_h, OP_NOOP, block_owner));
+    struct notifier_args args = { .s = s, .fd = fd };
+    pthread_t t;
+    ck_assert_int_eq(0, pthread_create(&t, NULL, notifier, &args));
+
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    ck_assert_uint_eq(SELECTOR_SUCCESS, selector_select(s));
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    ck_assert_int_eq(0, pthread_join(t, NULL));
+
+    ck_assert_uint_eq(1, block_calls);
+    ck_assert_ptr_eq(block_owner, block_data);
+    ck_assert_int_lt(t1.tv_sec - t0.tv_sec, 5); // no esperó el timeout
+
+    ck_assert_uint_eq(SELECTOR_SUCCESS, selector_unregister_fd(s, fd));
     selector_destroy(s);
 }
 END_TEST
@@ -372,6 +596,11 @@ suite(void) {
     tcase_add_test(tc, test_selector_notify_block_reused_fd);
     tcase_add_test(tc, test_selector_notify_block_unregistered_fd);
     tcase_add_test(tc, test_selector_notify_block_before_first_select);
+    tcase_add_test(tc, test_selector_notify_block_wakes_select);
+    tcase_add_test(tc, test_selector_fd_above_fd_setsize);
+    tcase_add_test(tc, test_selector_register_fd_equal_to_capacity);
+    tcase_add_test(tc, test_selector_select_with_last_fd);
+    tcase_add_test(tc, test_selector_fd_out_of_range);
     suite_add_tcase(s, tc);
 
     return s;

@@ -1,7 +1,7 @@
 /**
  * resolv_test.c - resolución en un thread aparte, con aviso al selector
  *
- * Usa un selector real (pselect + SIGALRM) y un pipe registrado como el fd
+ * Usa un selector real (poll + self-pipe) y un pipe registrado como el fd
  * dueño del aviso. Se resuelven solo literales y `localhost' (no hace
  * falta red), salvo el nombre inexistente bajo `.invalid' (RFC 6761), que
  * sin red igual falla.
@@ -40,7 +40,6 @@ struct owner {
 
 static void owner_init(struct owner *o) {
     const struct selector_init conf = {
-        .signal         = SIGALRM,
         .select_timeout = {.tv_sec = 0, .tv_nsec = 50 * 1000 * 1000},
     };
     ck_assert_int_eq(SELECTOR_SUCCESS, selector_init(&conf));

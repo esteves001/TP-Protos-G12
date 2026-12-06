@@ -1,8 +1,9 @@
 # Proxy SOCKSv5 — TP Final, Protocolos de Comunicación (ITBA, 2026/2)
 
 Servidor proxy SOCKSv5 (RFC 1928) con autenticación usuario/contraseña (RFC 1929), en C11,
-un solo thread, sockets no bloqueantes multiplexados con `pselect`. Incluye protocolo propio de
-administración/monitoreo y su cliente.
+un solo thread, sockets no bloqueantes multiplexados con `poll` (sin el techo de 1024 fds de `select`).
+Incluye protocolo propio de administración/monitoreo y su cliente. Probado con 2000 clientes simultáneos
+(ver [`docs/stress-resultados.md`](docs/stress-resultados.md)).
 
 Guía completa de arquitectura, restricciones y convenciones: [`AGENTS.md`](AGENTS.md).
 Consigna de la cátedra: [`docs/consigna-20262-r0.txt`](docs/consigna-20262-r0.txt).
@@ -20,7 +21,7 @@ Flags: `-std=c11 -pedantic -Wall -Wextra -D_POSIX_C_SOURCE=200809L`. Compila sin
 Las dependencias entre `.c` y headers se generan solas (`-MMD -MP`).
 
 Dependencias (Ubuntu): `build-essential git valgrind check pkg-config curl netcat-openbsd iperf3 xxd python3`
-(`python3` solo lo usan `test/e2e/etapa1.sh`, `test/e2e/etapa2.sh`, `test/e2e/etapa3.sh`, `test/e2e/etapa4.sh` y `test/e2e/etapa5.sh`).
+(`python3` solo lo usan los scripts de `test/e2e/` salvo `smoke.sh`: origins locales y clientes de prueba).
 Target: Linux. macOS no es target.
 
 ## Verificar
@@ -36,6 +37,9 @@ test/e2e/etapa2.sh bin/socks5d 1080 [valgrind]  # destinos IPv6 y FQDN (origin e
 test/e2e/etapa3.sh bin/socks5d 1080 [valgrind]  # autenticación usuario/contraseña (-u juan:1234) y usuarios en caliente
 test/e2e/etapa4.sh bin/socks5d 1080 [valgrind]  # registro de acceso en stdout y métricas por STATS
 test/e2e/etapa5.sh bin/socks5d 1080 [valgrind]  # protocolo de admin en :8080 (puerto + 7000) y bin/client
+test/e2e/etapa6.sh bin/socks5d 1080 [valgrind]  # sin fds (EMFILE), timeouts de inactividad, seguridad del admin,
+                                                # stdout solo con el registro, 600 clientes con fds > 1024
+test/e2e/stress.sh bin/socks5d 1080             # stress: 1 a 2000 clientes con ulimit -n 1024, 4096 y 524288 (~5 min)
 make clean && make debug && make test       # tests unitarios con ASan/UBSan; después los scripts de nuevo
 ```
 
@@ -46,6 +50,11 @@ ulimit -n 4096
 ./bin/socks5d -p 1080 -P 8080 -a admin:secreto -u juan:1234
 ```
 
+Cada conexión usa dos fds (cliente y origin): con `ulimit -n 1024` entran ~500 conexiones simultáneas, con
+4096 ~2000. Sin fds libres, las conexiones nuevas esperan en el backlog hasta que se libere una (no se
+rechazan ni se consume CPU). Los mensajes de arranque (`Listening on ...`) van a stderr; stdout es solo
+para el registro de acceso.
+
 Opciones de `socks5d`:
 
 | Opción | Qué hace | Default |
@@ -54,7 +63,7 @@ Opciones de `socks5d`:
 | `-p <puerto>` | puerto del proxy SOCKS | `1080` |
 | `-L <dirección>` | dirección del servicio de administración (IPv4 o IPv6 literal) | `127.0.0.1` |
 | `-P <puerto>` | puerto del servicio de administración | `8080` |
-| `-a <usuario>:<clave>` | credencial de administración. Sin ella el servicio escucha pero todo `AUTH` falla | — |
+| `-a <usuario>:<clave>` | credencial de administración: 1 a 255 bytes imprimibles sin espacios (0x21–0x7E) cada parte. Sin ella el servicio escucha pero todo `AUTH` falla | — |
 | `-u <usuario>:<clave>` | usuario del proxy (hasta 10 por línea de comandos; más con `adduser`). Con al menos uno, el proxy exige autenticación usuario/contraseña (RFC 1929); sin ninguno, solo acepta conexiones sin autenticación | — |
 | `-h`, `-v` | ayuda y versión | |
 
@@ -65,10 +74,11 @@ que el servidor. Imprime los datos en stdout y los errores en stderr. Sale con 0
 `+OK`, 1 si respondió `-ERR` y 2 ante un error de uso o de conexión.
 
 ```sh
-./bin/client -a admin:secreto config                  # buffer_size 4096 / linger_timeout 5 / connect_timeout 10
+./bin/client -a admin:secreto config                  # buffer_size 4096 / linger_timeout 5 / connect_timeout 10 / idle_timeout 120
 ./bin/client -a admin:secreto set buffer_size 8192    # tamaño de buffer de las conexiones nuevas
 ./bin/client -a admin:secreto set linger_timeout 3    # segundos de espera tras un reply de error (1-9)
 ./bin/client -a admin:secreto set connect_timeout 5   # segundos para resolver y por intento de connect (1-60)
+./bin/client -a admin:secreto set idle_timeout 300    # inactividad: handshake y túnel sin tráfico (1-3600)
 ./bin/client -a admin:secreto stats                   # métricas
 ./bin/client -a admin:secreto users                   # usuarios del proxy
 ./bin/client -a admin:secreto adduser juan 1234
@@ -79,6 +89,13 @@ que el servidor. Imprime los datos en stdout y los errores en stderr. Sale con 0
 El protocolo es texto por líneas y también se puede usar a mano con `nc 127.0.0.1 8080` (ver
 `docs/protocolo-admin.txt`). Los cambios de usuarios (`adduser`, `deluser`, `passwd`) aplican a las conexiones
 nuevas; las ya autenticadas siguen hasta que terminan. La tabla admite hasta 64 usuarios (`USERS_MAX`).
+Se atienden hasta 8 sesiones de administración a la vez (una más recibe `-ERR 429`); una sesión sin `AUTH`
+se cierra a los `idle_timeout` segundos de abierta, y una autenticada tras `idle_timeout` segundos sin
+comandos.
+
+Timeouts (`idle_timeout`, 120 s por defecto): una conexión SOCKS tiene ese plazo desde que se acepta para
+completar el handshake (hello, autenticación y request), y un túnel establecido se cierra si pasa ese
+tiempo sin que viaje ningún byte.
 
 ### Métricas y registro de acceso
 
@@ -123,7 +140,9 @@ curl --socks5 127.0.0.1:1080 http://1.1.1.1                           # IP direc
 | Headers, con las mismas carpetas que `src/` | `include/<subsistema>/` |
 | Cliente del protocolo de admin | `client/` |
 | Tests libcheck | `test/unit/` |
-| Pruebas de punta a punta (`smoke.sh`, `etapa1.sh`, `etapa2.sh`, `etapa3.sh`, `etapa4.sh`, `etapa5.sh`) | `test/e2e/` |
+| Pruebas de punta a punta (`smoke.sh`, `etapa1.sh` a `etapa6.sh`) y de stress (`stress.sh`) | `test/e2e/` |
+| Resultados del stress (conexiones simultáneas, throughput, memoria) | `docs/stress-resultados.md` |
+| Decisiones, cambios y problemas de la Etapa 6 (`poll`, timeouts, stress) | `docs/etapa6.md` |
 | Cambios hechos al esqueleto de la cátedra | `docs/cambios-esqueleto.md` |
 | Especificación protocolo de admin | `docs/protocolo-admin.txt` |
 | Informe | `docs/informe.pdf` |

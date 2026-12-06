@@ -28,6 +28,7 @@
 
 #include "stm.h"
 #include "socks5nio.h"
+#include "passive.h"
 #include"netutils.h"
 
 #define N(x) (sizeof(x)/sizeof((x)[0]))
@@ -333,6 +334,12 @@ struct socks5 {
      * conexión aunque el peer no haya terminado. 0 = sin plazo.
      */
     time_t deadline;
+    /**
+     * COPY con un lado muerto (copy_fail) y el otro ya servido: el plazo
+     * vigente es el de linger_timeout y no se renueva con el tráfico (lo
+     * que mande el lado sano se descarta).
+     */
+    bool lingering;
 
     /** lista de conexiones vivas, la recorre socksv5_sweep */
     struct socks5 *active_prev, *active_next;
@@ -405,6 +412,16 @@ linger_deadline(struct socks5 *s) {
  */
 static void connect_deadline(struct socks5 *s) {
     s->deadline = now_seconds() + (time_t)config_get(CONFIG_CONNECT_TIMEOUT);
+}
+
+/**
+ * timeout de inactividad: idle_timeout (config). Se fija al aceptar (plazo
+ * para HELLO, AUTH y REQUEST, que no se renueva: un cliente que manda de a
+ * un byte no lo estira) y al entrar a COPY, donde se renueva con cada byte
+ * que pasa en cualquier dirección. Vencido, socksv5_sweep cierra.
+ */
+static void idle_deadline(struct socks5 *s) {
+    s->deadline = now_seconds() + (time_t)config_get(CONFIG_IDLE_TIMEOUT);
 }
 
 /** declaración forward: definida después de client_statbl */
@@ -504,6 +521,12 @@ socksv5_passive_accept(struct selector_key *key) {
     const int client = accept(key->fd, (struct sockaddr*) &client_addr,
                                                           &client_addr_len);
     if(client == -1) {
+        if(passive_out_of_fds(errno)) {
+            // sin fds la conexión queda en el backlog y el pasivo sigue
+            // listo: se deja de aceptar hasta que se libere una conexión
+            // (socksv5_close) o pase un segundo (passive_retry)
+            passive_pause(key->s, key->fd);
+        }
         goto fail;
     }
     if(selector_fd_set_nio(client) == -1) {
@@ -1261,9 +1284,10 @@ copy_next(struct selector_key *key, struct copy *d) {
     if(OP_NOOP == d->duplex && OP_NOOP == d->other->duplex) {
         return DONE;            // ambas direcciones cerradas
     }
-    if(0 == s->deadline && copy_only_lingering(d)) {
+    if(!s->lingering && copy_only_lingering(d)) {
         // el plazo corre recién ahora: mientras quedaban datos por entregar
-        // al lado sano no se lo apura
+        // al lado sano no se lo apura (rige el de inactividad)
+        s->lingering = true;
         linger_deadline(s);
     }
     if(SELECTOR_SUCCESS != selector_set_interest(key->s, *d->fd,
@@ -1308,6 +1332,7 @@ copy_start(struct selector_key *key) {
         c->duplex &= ~OP_READ;
         copy_shutdown_if_drained(o);
     }
+    idle_deadline(s);
     return copy_next(key, c);
 }
 
@@ -1345,6 +1370,9 @@ copy_read(struct selector_key *key) {
         if(d->other->duplex & OP_WRITE) {
             buffer_write_adv(d->rb, n);
         }
+        if(!ATTACHMENT(key)->lingering) {
+            idle_deadline(ATTACHMENT(key)); // hubo actividad
+        }
     } else if(n == 0) {
         // EOF: no se lee más de acá. Al otro lado se le hace shutdown
         // cuando termine de recibir lo que quedó en el buffer.
@@ -1366,6 +1394,9 @@ copy_write(struct selector_key *key) {
     const ssize_t n = send(key->fd, ptr, count, MSG_NOSIGNAL);
     if(n >= 0) {
         buffer_read_adv(d->wb, n);
+        if(n > 0 && !ATTACHMENT(key)->lingering) {
+            idle_deadline(ATTACHMENT(key)); // hubo actividad
+        }
         // se cuentan los bytes que el peer aceptó, no los que se leyeron:
         // lo que queda en el buffer al cerrar no viajó
         if(key->fd == ATTACHMENT(key)->client_fd) {
@@ -1527,6 +1558,7 @@ socks5_new(int client_fd) {
     buffer_init(&ret->write_buffer, size, ret->raw_buff + size);
 
     ret->references = 1;
+    idle_deadline(ret); // plazo para HELLO, AUTH y REQUEST
     active_add(ret);
     metrics_connection_opened();
 finally:
@@ -1582,6 +1614,9 @@ socksv5_block(struct selector_key *key) {
 static void
 socksv5_close(struct selector_key *key) {
     socks5_destroy(ATTACHMENT(key));
+    // el fd se cierra apenas vuelve esto: si un accept se había pausado
+    // por falta de fds, ya puede aceptar
+    passive_resume(key->s);
 }
 
 static void
@@ -1637,7 +1672,8 @@ socksv5_sweep(fd_selector selector) {
                     socksv5_write(&key);
                     break;
                 default:
-                    // CLOSING o la espera tras copy_fail: se cierra
+                    // inactividad (HELLO, AUTH, REQUEST o COPY), CLOSING o
+                    // la espera tras copy_fail: se cierra
                     socksv5_done(&key);
                     break;
             }

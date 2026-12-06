@@ -312,9 +312,12 @@ if [ "$MODE" = valgrind ]; then
         "$tmp/valgrind.log" | sed 's/^==[0-9]*== */     valgrind: /'
     [ $rc -ne 0 ] && cat "$tmp/valgrind.log"
 fi
-if [ -s "$tmp/proxy.err" ]; then
+# las líneas de arranque y de apagado van a stderr (stdout es solo para el
+# registro de acceso): no son un problema y no se muestran
+STARTUP='^(Listening on|Management on) TCP |^signal [0-9]+, cleaning up and exiting$'
+if grep -qvE "$STARTUP" "$tmp/proxy.err" 2>/dev/null; then
     echo "--- stderr del proxy:"
-    cat "$tmp/proxy.err"
+    grep -vE "$STARTUP" "$tmp/proxy.err"
 fi
 
 [ $fail -eq 0 ] && echo "== etapa3: todo ok" || echo "== etapa3: HUBO FALLAS"

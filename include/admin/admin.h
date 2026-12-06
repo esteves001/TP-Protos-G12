@@ -96,8 +96,26 @@ admin_session_pending(const struct admin_session *s);
 void
 admin_session_continue(struct admin_session *s, buffer *wb);
 
+/**
+ * cantidad máxima de sesiones de administración abiertas a la vez. Una
+ * conexión más recibe "-ERR 429 ..." en lugar del saludo y se cierra. Las
+ * sesiones son de un administrador (o un script de monitoreo): con 8 sobra,
+ * y acota los fds y la memoria que alguien puede ocupar abriendo
+ * conexiones sin autenticarse.
+ */
+#define ADMIN_MAX_CONNECTIONS 8
+
 /** handle_read del socket pasivo. `key->data' es un struct admin_server */
 void
 admin_passive_accept(struct selector_key *key);
+
+/**
+ * cierra las sesiones con el plazo de inactividad vencido (idle_timeout de
+ * la config). Antes del AUTH el plazo corre desde el accept y no se renueva;
+ * autenticada, se renueva con cada byte que manda el cliente. Revisa como
+ * mucho una vez por segundo; main.c la llama en cada vuelta del selector.
+ */
+void
+admin_sweep(fd_selector s);
 
 #endif

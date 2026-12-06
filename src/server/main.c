@@ -44,12 +44,20 @@
  */
 #define RESOLV_SHUTDOWN_SECONDS 5
 
-static bool done = false;
+// la escribe el handler de la señal: volatile sig_atomic_t (C11 7.14.1.1)
+static volatile sig_atomic_t done = 0;
 
 static void
 sigterm_handler(const int signal) {
-    printf("signal %d, cleaning up and exiting\n",signal);
-    done = true;
+    // a stderr (stdout es solo para el registro de acceso) y con write:
+    // printf no es async-signal-safe (el esqueleto lo usaba). Las dos
+    // señales que llegan acá son de dos cifras (SIGINT 2, SIGTERM 15).
+    char msg[] = "signal ??, cleaning up and exiting\n";
+    msg[7] = (char) ('0' + (signal / 10) % 10);
+    msg[8] = (char) ('0' + signal % 10);
+    const ssize_t ignored = write(STDERR_FILENO, msg, sizeof(msg) - 1);
+    (void) ignored;
+    done = 1;
 }
 
 int
@@ -106,7 +114,8 @@ main(const int argc, char **argv) {
                                         : "unable to open SOCKS socket";
             goto finally;
         }
-        fprintf(stdout, "Listening on TCP %s%s%s:%u\n", strchr(server_addrs[i], ':') ? "[" : "",
+        // a stderr: stdout es solo para el registro de acceso
+        fprintf(stderr, "Listening on TCP %s%s%s:%u\n", strchr(server_addrs[i], ':') ? "[" : "",
                 server_addrs[i], strchr(server_addrs[i], ':') ? "]" : "",
                 (unsigned)args.socks_port);
     }
@@ -116,7 +125,7 @@ main(const int argc, char **argv) {
         err_msg = "unable to open management socket";
         goto finally;
     }
-    fprintf(stdout, "Management on TCP %s:%u\n", args.mng_addr,
+    fprintf(stderr, "Management on TCP %s:%u\n", args.mng_addr,
             (unsigned) args.mng_port);
     if(NULL == args.admin.name) {
         fprintf(stderr, "sin credencial de management (-a): todo AUTH va a fallar\n");
@@ -124,13 +133,22 @@ main(const int argc, char **argv) {
 
     // registrar sigterm es útil para terminar el programa normalmente.
     // esto ayuda mucho en herramientas como valgrind.
-    signal(SIGTERM, sigterm_handler);
-    signal(SIGINT,  sigterm_handler);
+    // Con sigaction y no signal(): compilando con _POSIX_C_SOURCE (sin
+    // _DEFAULT_SOURCE), glibc le da a signal() semántica System V
+    // (SA_RESETHAND): el handler sirve una sola vez y un segundo SIGTERM
+    // (p. ej. durante la espera a los threads de DNS) mataba el proceso.
+    // Bajo Rosetta (x86_64 emulado) moría ya con el primero. Sin
+    // SA_RESTART: la espera del selector vuelve con EINTR.
+    struct sigaction term = {
+        .sa_handler = sigterm_handler,
+    };
+    sigemptyset(&term.sa_mask);
+    sigaction(SIGTERM, &term, NULL);
+    sigaction(SIGINT,  &term, NULL);
     // un peer que cierra mientras escribimos no debe matar el proceso
     signal(SIGPIPE, SIG_IGN);
 
     const struct selector_init conf = {
-        .signal = SIGALRM,
         // 1 s (el esqueleto usaba 10): aunque no haya actividad, el loop
         // vuelve a tiempo para que socksv5_sweep cierre las conexiones con
         // plazo vencido.
@@ -192,6 +210,8 @@ main(const int argc, char **argv) {
             goto finally;
         }
         socksv5_sweep(selector);
+        admin_sweep(selector);
+        passive_retry(selector);
     }
     // salida normal por SIGTERM/SIGINT: err_msg queda en NULL y ret en 0.
     // (el esqueleto seteaba err_msg = "closing" y terminaba con perror y
