@@ -180,7 +180,7 @@ Salida esperada:
 | # | Qué mirar | Esperado |
 |---|---|---|
 | 1, 10 | líneas con `warning:` o `error:` | ninguna |
-| 2, 10 | una línea `100%: Checks: N, Failures: 0, Errors: 0` por suite | 17 suites: admin_parser 23, admin 34, auth 22, buffer 1, config 20, hello 7, log 11, metrics 19, netutils 2, parser 1, parser_utils 1, passive 4, request 27, resolv 6, selector 10, stm 1, users 34 |
+| 2, 10 | una línea `100%: Checks: N, Failures: 0, Errors: 0` por suite | 17 suites: admin_parser 23, admin 34, auth 22, buffer 1, config 20, hello 7, log 11, metrics 19, netutils 2, parser 1, parser_utils 1, passive 4, request 27, resolv 6, selector 11, stm 1, users 34 |
 | 3 | líneas `ok` / `FAIL` | 5 `ok`, 0 `FAIL`; `SIGTERM: exit code 0` |
 | 4 | última línea | `== etapa1: todo ok` (16 `ok`; el caso `http://1.1.1.1` se salta sin internet) |
 | 4b, 10b | última línea | `== etapa2: todo ok` (19 `ok`; necesita loopback IPv6). Los casos 8 y 13 dicen si ejercitan la iteración (solo si `localhost` resuelve primero a `::1`) |
@@ -488,6 +488,10 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
   mientras corría `getaddrinfo`, el aviso del thread le llegaba a otra conexión. **Corregido** en la Etapa 2:
   `selector_notify_block(s, fd, data)` y el aviso solo se despacha si el fd sigue registrado con ese `data`.
   Regresión en `selector_test.c`.
+- `selector_new` dejaba `selector_thread` en 0 hasta el primer `selector_select`: un `selector_notify_block`
+  anterior hacía `pthread_kill(0, ...)` → SIGSEGV (glibc ≥ 2.34). Lo exponía `resolv_test` de forma
+  intermitente en la VM (el thread de DNS terminaba antes del primer `select`); en el servidor no se da.
+  **Corregido** en la Etapa 4: `selector_new` asigna `pthread_self()`. Regresión en `selector_test.c` (11).
 - `hello_process` solo aceptaba método `0x00`. **Corregido** en la Etapa 3: `on_hello_method` exige `0x02` si
   hay usuarios cargados y `0x00` si no.
 - `socksv5_passive_accept`: si `accept` falla con `EMFILE`/`ENFILE`, la conexión queda en el backlog, el fd
@@ -625,6 +629,9 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
     antes del request no dejan línea: no hay destino que registrar; la auth fallida sí cuenta en
     `auth_failures`); bytes contados al `send`, no al `recv`; fecha en UTC; campo `A` de tipo de registro
     para convivir con el sniffer POP3 de la 2.ª entrega; control chars → `?`.
+  - Bug del esqueleto encontrado al verificar en la VM: `resolv_test` moría con SIGSEGV a veces porque
+    `selector_thread` valía 0 hasta el primer `selector_select` (§7). Corregido en `selector_new`, regresión
+    en `selector_test` (pasa de 10 a 11 checks).
   - Verificado: pendiente de correr la secuencia de §4 en la VM aarch64 (y x86_64).
     Sin tests unitarios para los hooks en `socks5nio.c` (no hay harness de la stm): los cubre `etapa4.sh`.
   - Pendiente (etapa 6): `Listening on` / `Management on` todavía van a stdout.

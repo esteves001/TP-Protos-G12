@@ -26,6 +26,19 @@ Formato: archivo, qué se cambió, por qué, commit.
   comparación de punteros alcanza porque la conexión retiene una referencia
   mientras corre el trabajo, así que su `struct socks5` no vuelve al pool
   ni se reusa antes del aviso. Etapa 2.
+- `selector_new` asigna `selector_thread = pthread_self()`. Antes quedaba en
+  0 (del `memset`) hasta el primer `selector_select`, y un
+  `selector_notify_block` anterior hacía `pthread_kill(0, SIGALRM)`: en
+  glibc ≥ 2.34 eso desreferencia el `pthread_t` y mata el proceso con
+  SIGSEGV (en glibc anteriores devolvía `ESRCH` y el aviso quedaba encolado
+  sin señal, hasta que el timeout del `pselect` lo recogiera). Apareció como
+  falla intermitente de `resolv_test` en la VM: el thread de `getaddrinfo`
+  terminaba antes de que el test llamara a `selector_select` por primera
+  vez. En el servidor no se da (los threads de resolución nacen desde un
+  handler, o sea dentro de un `selector_select`), pero el selector no tiene
+  por qué depender de eso. Regresión
+  `test_selector_notify_block_before_first_select` (SIGSEGV con el código
+  viejo). Etapa 4.
 
 ## stm.h
 

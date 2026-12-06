@@ -296,6 +296,10 @@ selector_new(const size_t initial_elements) {
         ret->master_t.tv_nsec = conf.select_timeout.tv_nsec;
         assert(ret->max_fd == 0);
         ret->resolution_jobs  = 0;
+        // el thread que crea el selector es el que lo corre. Si quedara en
+        // 0 hasta el primer selector_select, un aviso (selector_notify_block)
+        // anterior haría pthread_kill(0, ...): SIGSEGV en glibc >= 2.34.
+        ret->selector_thread  = pthread_self();
         pthread_mutex_init(&ret->resolution_mutex, 0);
         if(0 != ensure_capacity(ret, initial_elements)) {
             selector_destroy(ret);
