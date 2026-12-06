@@ -166,7 +166,9 @@ test/e2e/etapa3.sh bin/socks5d 1080 valgrind             # 7  (2-3× más lento)
 test/e2e/etapa4.sh bin/socks5d 1080 valgrind             # 7b
 test/e2e/etapa5.sh bin/socks5d 1080 valgrind             # 8
 test/e2e/etapa2.sh bin/socks5d 1080 valgrind             # 8b (levanta 3 proxies bajo valgrind)
-for t in bin/test/*_test; do valgrind -q --leak-check=full --error-exitcode=1 $t | tail -1; done   # 9
+VG="valgrind -q --leak-check=full --error-exitcode=1"
+for t in bin/test/*_test; do $VG $t | tail -1; done                                       # 9
+for i in $(seq 1 30); do $VG bin/test/resolv_test >/dev/null 2>&1 || echo "falla $i"; done; echo fin   # 9b (~1 min; carreras de threads)
 make clean && make debug && make test                # 10 ASan/UBSan
 test/e2e/etapa2.sh bin/socks5d 1080                      # 10b bajo ASan/UBSan
 test/e2e/etapa3.sh bin/socks5d 1080                      # 11 bajo ASan/UBSan
@@ -189,6 +191,7 @@ Salida esperada:
 | 6, 12 | última línea | `== etapa5: todo ok` (26 `ok`) |
 | 7, 7b, 8, 8b | antes del `todo ok` | `valgrind: All heap blocks were freed -- no leaks are possible` y `valgrind: ERROR SUMMARY: 0 errors from 0 contexts` |
 | 9 | una línea por suite | `100%: ...` sin ninguna línea `==PID==` de valgrind en medio |
+| 9b | salida | solo `fin`, ninguna línea `falla N`. Una sola falla en 30 es un bug (ya no hay ventana conocida: §5, "Threads joinables") |
 | 11, 11b, 12 | sección `--- stderr del proxy:` al final | ausente o vacía. `AddressSanitizer`, `LeakSanitizer` o `runtime error:` = falla |
 
 Cómo clasificar una falla:
@@ -201,7 +204,9 @@ Cómo clasificar una falla:
 - `FAIL` en un caso con el proxy vivo → bug de código o del script. Guardar la línea `FAIL` completa (trae lo
   que llegó vs. lo esperado) y la sección `--- stderr del proxy:`.
 - `SIGTERM: exit code` ≠ 0 bajo valgrind → leak o error de memoria; el script imprime las líneas `definitely
-  lost` / `ERROR SUMMARY` y el log completo.
+  lost` / `ERROR SUMMARY` y el log completo. **Excepción conocida**: si el log dice `Syscall param pselect6(sig)
+  points to unaddressable byte(s)` (y el stderr del proxy `serving: Bad address`, exit 2), es el falso
+  positivo de valgrind de §7, no un bug: repetir la corrida y anotarlo como intermitente.
 - `100%` con `Checks` distinto de la tabla → se agregaron o perdieron tests; no es falla pero hay que
   actualizar esta tabla y §9.
 - Un `FAIL` que no se repite al correr de nuevo → anotarlo igual como intermitente, con la salida. No
@@ -268,8 +273,8 @@ seguir copiando en la otra dirección. La conexión termina cuando ambas direcci
 ### DNS en thread (resolv.c)
 
 `REQUEST_READ` con ATYP=03 llama `resolv_start(selector, client_fd, s, fqdn, port)`, que aloca un
-`struct resolv_job` (copia del nombre y del puerto) y lanza un thread detached con todas las señales
-bloqueadas. El thread hace `getaddrinfo(name, port, {AF_UNSPEC, SOCK_STREAM, IPPROTO_TCP,
+`struct resolv_job` (copia del nombre y del puerto) y lanza un thread (joinable, ver "Apagado") con todas
+las señales bloqueadas. El thread hace `getaddrinfo(name, port, {AF_UNSPEC, SOCK_STREAM, IPPROTO_TCP,
 AI_NUMERICSERV})`, deja el resultado **en el job** y avisa con `selector_notify_block(selector, client_fd, s)`.
 El selector interrumpe su `pselect` por señal y llama `handle_block` → `on_block_ready` de RESOLV
 (`resolv_block`), que retira el resultado con `resolv_take` y conecta.
@@ -293,15 +298,22 @@ El selector interrumpe su `pselect` por señal y llama `handle_block` → `on_bl
   `selector_destroy`, llama `resolv_shutdown(RESOLV_SHUTDOWN_SECONDS)` (5 s, `pthread_cond_timedwait` con
   `CLOCK_MONOTONIC`). Si vence el tope sale igual y lo avisa por stderr.
   - Por qué no cancelarlos (`pthread_cancel`): no garantiza que glibc libere lo que tenía alocado dentro de
-    `getaddrinfo` (el aviso de valgrind podría seguir), obliga a threads joinables con una lista, y una
-    cancelación en el lugar equivocado deja el mutex tomado o el job sin liberar. `pthread_kill` con una
-    señal mortal mata el proceso entero. La única ventaja (SIGTERM inmediato) no compensa.
+    `getaddrinfo` (el aviso de valgrind podría seguir), y una cancelación en el lugar equivocado deja el
+    mutex tomado o el job sin liberar. `pthread_kill` con una señal mortal mata el proceso entero. La única
+    ventaja (SIGTERM inmediato) no compensa.
   - Por qué con tope: un DNS que no contesta no debe impedir apagar el servidor. Peor caso: el SIGTERM tarda
     5 s más.
-  - Ventana conocida: el thread descuenta justo antes de retornar, así que el proceso puede terminar
-    mientras ese thread hace sus últimas instrucciones de salida. Cerrarla del todo exigiría threads
-    joinables y `pthread_join`. En la VM: 6 corridas de `etapa2.sh ... valgrind` limpias con el arreglo, 1
-    de 2 con falla sin él (2026-12-06).
+  - **Threads joinables (Etapa 4).** Con threads detached quedaba una ventana: `live--` corre antes del
+    `return`, y glibc libera el TLS y el estado del resolver del thread *después* del `return`. Si el proceso
+    salía en ese instante, valgrind marcaba esos bloques como "possibly lost" (en la VM, `resolv_test` bajo
+    valgrind fallaba 1 de cada N aunque el test llamara a `resolv_shutdown`). Ahora `resolv.c` lleva una
+    lista de `struct thread_node` (tid + `done`, bajo el mismo mutex); `thread_done` marca el nodo y
+    `reap_done` hace `pthread_join` de los marcados y libera el nodo. Se llama en `resolv_start` (así los
+    terminados no se acumulan como zombies entre apagados) y en `resolv_shutdown` (cuando vuelve `true`, no
+    queda ningún thread ni a mitad de su salida). El join nunca espera a un externo: solo se joinea un
+    thread que ya pasó `thread_done`, y lo que le falta es el epílogo de glibc (µs; ms bajo valgrind). Es
+    la única espera a otro thread en el thread del selector: decirlo así en el informe. Los que siguen en
+    `getaddrinfo` al vencer el tope quedan en la lista y el proceso sale igual, como antes.
 
 ### Mapeo errno → REP (request.c)
 
@@ -470,12 +482,21 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
   `selector_select` (ver "Plazos" en §5). Etapa 1.
 - `main.c` escuchaba solo en `AF_INET`. **Corregido** en la Etapa 2: `-l` acepta IPv4 o IPv6 literal y sin `-l`
   escucha en `0.0.0.0` y `::` (`passive_socket`, con `IPV6_V6ONLY`; sin IPv6 en el host sigue solo con IPv4).
-- valgrind (3.26, aarch64) reporta a veces "Syscall param pselect6(sig) points to unaddressable byte(s)" al
-  terminar con SIGTERM (la señal llega durante el `pselect`). La dirección es de la memoria propia de valgrind
-  ("arena core"): falso positivo de su wrapper de `pselect6`. Pasa también en `main` (3 de 16 ciclos
-  levantar/curl/SIGTERM, 2026-12-06), así que cualquier `etapaN.sh ... valgrind` puede fallar de forma
-  intermitente por esto. **Pendiente** de decidir en el grupo: archivo de supresión para los scripts, o
-  repetir la corrida.
+- valgrind (3.24 x86_64, 3.26 aarch64; glibc ≥ 2.41) reporta a veces "Syscall param pselect6(sig) points to
+  unaddressable byte(s)" cuando una señal (SIGTERM, o el SIGALRM del aviso de DNS) llega durante el `pselect`.
+  Es falso: el `sig` que pasamos es `&emptyset`, un static válido, y la struct `{ss, len}` está en el stack de
+  glibc. Lo que se entendió en la Etapa 4 (2026-12-06): al creerlo inválido valgrind **reemplaza el argumento
+  por 1** antes de la syscall, el kernel devuelve `EFAULT`, `selector_select` lo toma como `SELECTOR_IO` y
+  `main` sale con `serving: Bad address` y código 2. Sin valgrind no pasa nunca (el kernel recibe el puntero
+  válido). Relacionado con los frames `__syscall_cancel` de glibc 2.41+ (valgrind KDE bug 502126; antecedente
+  del mismo wrapper: Red Hat bug 1344082). Hace flaky cualquier `etapaN.sh ... valgrind` (en `etapa2.sh`, que
+  levanta y mata 3 proxies, falla seguido). **Pendiente** de decidir en el grupo, fuera del alcance de la
+  Etapa 4; opciones evaluadas: (b) `main.c`: si `done` ya está en true, un error del `selector_select` que la
+  propia señal interrumpió no es error (apagado limpio, exit 0); (c) `test/valgrind.supp` con una sola
+  supresión `pselect6(sig)` + `fun:selector_select`, usada por los scripts (está escrita, quedó fuera del
+  repo); (a) reemplazar el aviso por señal por un self-pipe en `selector.c` (sin `pselect` ni señales; encaja
+  con la decisión `select` vs `poll` de la etapa 6, cambia la respuesta "¿por qué pselect?"). Mientras: repetir
+  la corrida.
 - `main.c` y `args.c`: socket de admin y opción `-a <usuario>:<clave>` (Etapa 5). Detalle en
   `docs/cambios-esqueleto.md`.
 - `stm.h` tenía un `struct selector_key *key;` global suelto. **Eliminado** en la Etapa 0.
@@ -597,7 +618,8 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
     IPv6, cada uno termina con 0).
   - [x] Apagado con resoluciones en curso: `resolv_shutdown` con tope de 5 s (decisión documentada en §5,
     "DNS en thread"). Salió de la verificación en la VM: `etapa2.sh ... valgrind` fallaba con "possibly
-    lost" porque un thread seguía en `getaddrinfo` al apagar. `resolv_test` pasa a 6 checks.
+    lost" porque un thread seguía en `getaddrinfo` al apagar. `resolv_test` pasa a 6 checks. (La ventana
+    que quedaba con threads detached se cerró en la Etapa 4: threads joinables, ver §5.)
 - [x] Etapa 3 (cerrada 2026-12-05, rama `etapa-3-auth` → `main`): users + auth
   RFC 1929. Hito `curl --socks5 juan:1234@127.0.0.1:1080 ...` ok; `--socks5-hostname` queda para la etapa 2 (FQDN).
   - `users.{c,h}` (tabla de 64, contrato `admin_ops`), `auth.{c,h}` (parser + marshall, patrón `hello`),
@@ -629,12 +651,16 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
     antes del request no dejan línea: no hay destino que registrar; la auth fallida sí cuenta en
     `auth_failures`); bytes contados al `send`, no al `recv`; fecha en UTC; campo `A` de tipo de registro
     para convivir con el sniffer POP3 de la 2.ª entrega; control chars → `?`.
-  - Bug del esqueleto encontrado al verificar en la VM: `resolv_test` moría con SIGSEGV a veces porque
-    `selector_thread` valía 0 hasta el primer `selector_select` (§7). Corregido en `selector_new`, regresión
-    en `selector_test` (pasa de 10 a 11 checks). También en la VM: `resolv_test` bajo valgrind daba
-    "possibly lost" a veces porque el test salía sin esperar al thread; ahora `owner_destroy` llama
-    `resolv_shutdown`, como `main.c`. Queda la ventana residual de §5 ("Ventana conocida"): `live--` corre
-    antes de que glibc libere el TLS del thread; cerrarla exige threads joinables (decisión del grupo).
+  - Dos hallazgos al verificar en la VM, los dos en `resolv_test`:
+    - Bug del esqueleto: SIGSEGV intermitente porque `selector_thread` valía 0 hasta el primer
+      `selector_select` y el aviso hacía `pthread_kill(0, ...)` (§7). Corregido en `selector_new`; regresión
+      en `selector_test` (10 → 11 checks, muere con el código viejo).
+    - "possibly lost" intermitente bajo valgrind. Primero el test: salía sin `resolv_shutdown`, que `main.c`
+      sí llama (`owner_destroy` lo hace ahora). Seguía fallando 1 de cada N: era la "ventana conocida" de los
+      threads detached. Cerrada pasando a threads joinables con `pthread_join` desde el thread del selector
+      (§5, "Threads joinables"). Verificación: 30 corridas seguidas de `resolv_test` bajo valgrind limpias.
+      Decisión que va al informe: un `pthread_join` acotado (sobre un thread que ya avisó) en el thread
+      principal, a cambio de cerrar la carrera en vez de suprimirla.
   - Verificado: pendiente de correr la secuencia de §4 en la VM aarch64 (y x86_64).
     Sin tests unitarios para los hooks en `socks5nio.c` (no hay harness de la stm): los cubre `etapa4.sh`.
   - Pendiente (etapa 6): `Listening on` / `Management on` todavía van a stdout.
@@ -684,7 +710,8 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   `test/e2e/etapa5.sh`); `select` vs `poll` (§7). Decidido en la Etapa 3: con usuarios cargados se exige `0x02`.
   Decidido: el protocolo de admin es texto por líneas (estilo POP3), ver `docs/protocolo-admin.txt`.
   Decidido en la Etapa 2: al apagar se espera hasta 5 s a los threads de resolución en vez de cancelarlos
-  (§5, "DNS en thread"). Abierto: supresión de valgrind para el falso positivo de `pselect6` (§7).
+  (§5, "DNS en thread"). Decidido en la Etapa 4: threads de resolución joinables (§5). Abierto: el falso
+  positivo de valgrind en `pselect6` (§7, con las opciones evaluadas y el mecanismo entendido).
 
 ## 10. Referencias
 
