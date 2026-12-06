@@ -148,6 +148,40 @@ faltantes..."):
 - Sin cambios: ya compilaba `client/*.c` con `netutils.o` y `buffer.o`, y
   linkea en los tests todos los objetos de `src/` menos `main.o`.
 
+## Etapa 3 (autenticación usuario/contraseña)
+
+Módulos nuevos, sin tocar código de la cátedra: `users.{c,h}` (tabla de
+usuarios) y `auth.{c,h}` (parser RFC 1929, mismo patrón que `hello`).
+
+### socks5nio.c
+
+- `on_hello_method` aceptaba solo `0x00`. Ahora elige según la tabla de
+  usuarios: con al menos uno exige `0x02` (usuario/contraseña); sin ninguno,
+  solo `0x00`. Cualquier otro método se ignora y si no apareció el requerido
+  se responde `05 FF` como antes.
+- `hello_write` ramifica con un `switch` sobre el método elegido:
+  `0x02` → `auth_start`, `0x00` → `request_start`, otro → `closing_start`.
+- Estados nuevos `AUTH_READ` y `AUTH_WRITE` (`struct auth_st` en la unión
+  `client`), entre `HELLO_WRITE` y `REQUEST_READ`. `AUTH_READ` entra por
+  `auth_start`, que consume lo que ya había en `rb` antes de pedir `OP_READ`
+  (mismo motivo que `request_start`). Con credenciales inválidas responde
+  `01 01` y pasa a `CLOSING` (RFC 1929 §2); con mensaje mal formado pasa a
+  `ERROR` sin reply.
+- `struct socks5` gana `username[256]` (el usuario autenticado, para el log
+  de acceso de la etapa 4). La clave no se guarda.
+
+### main.c
+
+- Carga los `-u` en la tabla con `users_add` antes de abrir sockets; un
+  duplicado o un campo inválido aborta el arranque con código 1.
+- `admin_ops` apunta a `users_add/del/passwd/at`. `metric_at` sigue en `NULL`
+  (etapa 4), así que `STATS` responde `503`.
+
+### args.c
+
+- `user()` valida que usuario y clave tengan de 1 a 255 bytes (límite de
+  RFC 1929, también el del parser del admin). Vale para `-u` y `-a`.
+
 ## Warnings corregidos (gcc 14.2, `-std=c11 -pedantic -Wall -Wextra`)
 
 Con `-D_GNU_SOURCE` fuera de `CFLAGS` (solo `-D_POSIX_C_SOURCE=200809L`)

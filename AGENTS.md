@@ -64,15 +64,15 @@ https://claude.ai/artifact/QMrypgpZewyf7eTvTvWphU
 │   ├── config.c/h        configuración en runtime (tabla de claves con rango)
 │   ├── admin_parser.c/h  parser incremental de líneas del protocolo de admin
 │   ├── admin.c/h         servidor del protocolo de admin, sesión y contrato `admin_ops`
-│   ├── auth.c/h          parser + marshall user/pass (RFC 1929)        [pendiente, etapa 3]
-│   ├── users.c/h         tabla de usuarios mutable en runtime          [pendiente, etapa 3]
+│   ├── auth.c/h          parser + marshall user/pass (RFC 1929)
+│   ├── users.c/h         tabla de usuarios mutable en runtime (64, contrato admin_ops)
 │   ├── metrics.c/h       contadores                                    [pendiente, etapa 4]
 │   └── log.c/h           registro de acceso                            [pendiente, etapa 4]
 ├── client/
 │   └── client.c          cliente del protocolo de admin (bin/client, I/O bloqueante)
-├── test/                 *_test.c (libcheck: admin, admin_parser, buffer, config, hello, netutils, parser,
-│                         parser_utils, request, selector, stm), tests.h (helpers cátedra), smoke.sh,
-│                         etapa1.sh, etapa5.sh; stress [etapa 6]
+├── test/                 *_test.c (libcheck: admin, admin_parser, auth, buffer, config, hello, netutils,
+│                         parser, parser_utils, request, selector, stm, users), tests.h (helpers cátedra),
+│                         smoke.sh, etapa1.sh, etapa3.sh, etapa5.sh; stress [etapa 6]
 ├── docs/
 │   ├── protocolo-admin.txt   especificación del protocolo de admin (estilo RFC, versión 1)
 │   ├── informe.pdf                                                     [pendiente, etapa 7]
@@ -100,6 +100,7 @@ ulimit -n 4096
 ./bin/client -P 8080 -a admin:secreto set buffer_size 8192
 test/smoke.sh bin/socks5d 1080 [valgrind]   # humo: hello 05 01 00 → 05 00, 05 01 02 → 05 FF, SIGTERM → 0
 test/etapa1.sh bin/socks5d 1080 [valgrind]  # proxy contra origin local: 200 MB + RSS, REP 05/07/08, de a un byte, concurrencia
+test/etapa3.sh bin/socks5d 1080 [valgrind]  # auth RFC 1929 con -u juan:1234: hello exige 02, 01 00/01 01, curl user:pass@, usuarios en caliente
 test/etapa5.sh bin/socks5d 1080 [valgrind]  # admin en :8080 (puerto + 7000): AUTH, códigos, CONFIG/SET, pipelining, cliente
 
 # probar a mano
@@ -113,11 +114,11 @@ valgrind --leak-check=full --show-leak-kinds=all ./bin/socks5d
 
 Entorno de referencia: VM Ubuntu 26.04 LTS, **aarch64**, gcc 15.2.0, GNU Make 4.4.1, valgrind 3.26.0, check 0.15.2.
 Dependencias: `build-essential git valgrind check pkg-config curl netcat-openbsd iperf3 xxd python3`
-(`python3` solo para `test/etapa1.sh` y `test/etapa5.sh`: origin HTTP local y clientes de prueba).
+(`python3` solo para `test/etapa1.sh`, `test/etapa3.sh` y `test/etapa5.sh`: origin HTTP local y clientes de prueba).
 El desarrollo se hace por SSH remoto sobre la VM; macOS no es target (faltan `MSG_NOSIGNAL`, etc.).
 
 - `make test` necesita libcheck (`check` + `pkg-config`); sin eso el link falla.
-- Cada verificación (`make test`, `smoke.sh`, `etapa1.sh`, `etapa5.sh`) se corre en tres variantes: normal, bajo valgrind
+- Cada verificación (`make test`, `smoke.sh`, `etapa1.sh`, `etapa3.sh`, `etapa5.sh`) se corre en tres variantes: normal, bajo valgrind
   (0 errores, sin leaks) y con ASan/UBSan (`make clean && make debug && make test`). `make test` bajo valgrind:
   `valgrind --leak-check=full --error-exitcode=1 bin/test/foo_test` por suite (valgrind sigue los `fork` de libcheck).
 - `make debug` requiere `make clean` antes: los `.o` de `make` no llevan ASan/UBSan y se mezclarían
@@ -155,9 +156,9 @@ ejecuta `on_departure` del viejo y `on_arrival` del nuevo al saltar.
 | Estado | Interés | Qué hace | Siguiente |
 |---|---|---|---|
 | HELLO_READ | OP_READ client | parser hello | HELLO_WRITE |
-| HELLO_WRITE | OP_WRITE client | manda `05 METHOD` | AUTH_READ si METHOD=02, REQUEST_READ si 00, CLOSING si FF |
-| AUTH_READ | OP_READ client | parser RFC 1929 (VER=**01**) | AUTH_WRITE |
-| AUTH_WRITE | OP_WRITE client | manda `01 STATUS` | REQUEST_READ si ok, ERROR si no |
+| HELLO_WRITE | OP_WRITE client | manda `05 METHOD`. METHOD = 02 si hay usuarios cargados y el cliente lo ofreció, 00 si no hay usuarios y lo ofreció, FF si no | AUTH_READ si METHOD=02, REQUEST_READ si 00, CLOSING si FF |
+| AUTH_READ | OP_READ client | se entra por `auth_start` (consume lo que ya está en `rb`); parser RFC 1929 (VER=**01**), `users_check`, guarda `username` | AUTH_WRITE; ERROR si mal formado |
+| AUTH_WRITE | OP_WRITE client | manda `01 STATUS` | REQUEST_READ si STATUS=00, CLOSING si no (RFC 1929 §2) |
 | REQUEST_READ | OP_READ client | parser request | RESOLV si ATYP=03, CONNECTING si 01/04 |
 | RESOLV | OP_NOOP (thread) | `getaddrinfo` en pthread, vuelve por `on_block_ready` | CONNECTING |
 | CONNECTING | OP_WRITE origin, OP_READ client | `connect` no bloqueante, `SO_ERROR` + `getpeername`; si falla, próxima `addrinfo`. Lo que mande el cliente va a c2o; su EOF se recuerda para COPY | REQUEST_WRITE |
@@ -256,6 +257,13 @@ Especificación completa en `docs/protocolo-admin.txt`. Texto por líneas (CRLF 
   estructura `admin_ops` de `main.c` con sus funciones. `STATS` debe incluir `historic_connections`,
   `current_connections` y `bytes_transferred` (consigna §1.6).
 
+### Usuarios (users.c)
+
+Tabla fija de `USERS_MAX` (64) entradas, compacta (borrar mueve la última al hueco), nombre y clave de 1..255
+bytes en texto plano. `users_check` es la validación de RFC 1929; `users_add/del/passwd/at` tienen las firmas
+del contrato `admin_ops` y `main.c` las cablea. `users_count()` decide la política del hello. Los cambios
+aplican a conexiones nuevas; las ya autenticadas no vuelven a consultar la tabla.
+
 ### Estado compartido sin locks
 
 Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde el thread del selector
@@ -311,7 +319,8 @@ Métricas, tabla de usuarios y configuración se leen y escriben **solo** desde 
 - `handle_block_notifications` busca la conexión solo por número de fd: si el fd se cerró y se reusó
   mientras corría `getaddrinfo`, el aviso del thread le llega a otra conexión. **Pendiente**: resolverlo antes
   de implementar RESOLV (Etapa 2).
-- `hello_process` solo acepta método `0x00`; hay que extenderlo para `0x02` según haya usuarios configurados.
+- `hello_process` solo aceptaba método `0x00`. **Corregido** en la Etapa 3: `on_hello_method` exige `0x02` si
+  hay usuarios cargados y `0x00` si no.
 - `socksv5_passive_accept`: si `accept` falla con `EMFILE`/`ENFILE`, la conexión queda en el backlog, el fd
   pasivo sigue listo y el loop queda al 100 % de CPU. **Pendiente** (etapa 6, aparece con `ulimit -n 1024`):
   pasar el fd pasivo a `OP_NOOP` y volver a `OP_READ` al liberar una conexión.
@@ -372,7 +381,22 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
 - [ ] Etapa 2: IPv6, FQDN con thread, iteración de addrinfo, errno → REP, escucha IPv6. **Antes de RESOLV**:
   resolver el aviso de DNS a la conexión equivocada (ver §7): guardar `data` en el job y compararlo con
   `item->data`, o descartar los jobs del fd al desregistrar.
-- [ ] Etapa 3: users + auth RFC 1929. Hito: `curl --socks5-hostname user:pass@...`.
+- [x] Etapa 3 (2026-12-05, rama `etapa-3-auth` desde `main` con las Etapas 1 y 5, **sin mergear**): users + auth
+  RFC 1929. Hito `curl --socks5 juan:1234@127.0.0.1:1080 ...` ok; `--socks5-hostname` queda para la etapa 2 (FQDN).
+  - `users.{c,h}` (tabla de 64, contrato `admin_ops`), `auth.{c,h}` (parser + marshall, patrón `hello`),
+    estados AUTH_READ/AUTH_WRITE en `socks5nio.c`, política del hello (con usuarios se exige `02`), `username`
+    en `struct socks5` para el log, `main.c` carga `-u` y cablea `admin_ops`, `args.c` valida `-u`/`-a` (1..255).
+  - Tests: `users_test` (31), `auth_test` (20), `test/etapa3.sh` (19 casos). `etapa5.sh` prueba `USERS`,
+    `ADDUSER`, `DELUSER`, `PASSWD` con la tabla real. `smoke.sh` y `etapa1.sh` pasan `-P` (pendiente de la 5).
+  - Verificado el 2026-12-05 en x86_64 (contenedor Ubuntu 25.04): `make` y `make debug` sin warnings, 13 suites
+    al 100 % (también `CK_FORK=no`), `smoke.sh`, `etapa1.sh`, `etapa3.sh` y `etapa5.sh` normal, bajo valgrind
+    (0 errores, sin leaks) y con ASan/UBSan. Falta aarch64.
+  - Decisiones: con usuarios cargados se exige `02` (un cliente que solo ofrece `00` recibe `05 FF`); auth por
+    conexión, sin estado entre conexiones; claves en texto plano en RAM (va al informe); `01 01` cierra vía
+    CLOSING; mensaje mal formado → ERROR sin reply. Byte `0x00` dentro de la clave se compara como C string:
+    nunca matchea una clave cargada, así que rechaza (documentar).
+  - Pendiente: `STATS` sigue en 503 hasta `metrics` (etapa 4); el log de acceso (etapa 4) ya tiene
+    `s->username` disponible.
 - [ ] Etapa 4: log de acceso + métricas.
 - [x] Etapa 5 (cerrada 2026-12-05, rama `etapa-5-admin` → `main`): protocolo de admin, servidor,
   configuración en caliente y cliente.
@@ -383,11 +407,9 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   - Verificado el 2026-12-05 en x86_64 (Ubuntu 22.04, gcc 11.4.0, valgrind 3.18.1): `make` y `make debug` sin
     warnings, 11 suites de libcheck al 100 % (también con `CK_FORK=no`), `smoke.sh`, `etapa1.sh` y `etapa5.sh`
     normal, y todo eso bajo valgrind (0 errores, sin leaks) y con ASan/UBSan. Falta aarch64.
-  - Pendiente: cablear `admin_ops` en `main.c` cuando existan `users` (etapa 3) y `metrics` (etapa 4); hasta
-    entonces `STATS`, `USERS`, `ADDUSER`, `DELUSER` y `PASSWD` responden 503.
-  - Pendiente: `smoke.sh` y `etapa1.sh` levantan el servidor sin `-P`, así que el admin queda en 8080 y si
-    ese puerto está ocupado el servidor no arranca (decidido: sin admin no arranca). Pasarles `-P`. Además
-    un comentario de `etapa1.sh` todavía nombra `SOCKS5_LINGER_SECONDS`.
+  - Pendiente: cablear `metric_at` en `main.c` cuando exista `metrics` (etapa 4); hasta entonces `STATS`
+    responde 503. Los comandos de usuarios quedaron cableados en la Etapa 3.
+  - `smoke.sh` y `etapa1.sh` levantaban el servidor sin `-P` (admin en 8080 fijo). Resuelto en la Etapa 3.
   - Sabido, sin test (escenario raro): después de `QUIT` o del tercer `AUTH` fallido, si el cliente mandó
     más datos que quedaron sin leer, el `close` sale con RST y puede perderse la última respuesta. Arreglo:
     cierre como CLOSING (`shutdown` + descartar hasta EOF con plazo).
@@ -403,23 +425,25 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
 ### Estado actual (2026-12-05)
 
 - Ramas: `main` tiene las Etapas 1 y 5 completas (merges de `etapa-1-proxy` y `etapa-5-admin`, 2026-12-05).
-  Las Etapas 2, 3 y 4 las hacen otros integrantes en paralelo.
+  La Etapa 3 está en `etapa-3-auth` (desde `main`, lista para mergear). Las Etapas 2 y 4 las hacen otros
+  integrantes en paralelo.
 - Regla: el `AGENTS.md` de `main` refleja siempre el estado completo del proyecto, incluido el trabajo que
   todavía está en otras ramas. Cada vez que se actualiza en una rama, llevar el mismo archivo a `main`.
 - Qué funciona: proxy SOCKS5 sin autenticación hacia destinos IPv4 (probado con HTTP, HTTPS y keep-alive;
   sirve para cualquier TCP), conexiones persistentes, backpressure, errores REP 05/07/08, cierre con FIN tras
   un reply de error, plazos por conexión, protocolo de admin en `127.0.0.1:8080` (`-L`, `-P`, `-a`),
   `CONFIG`/`SET` de `buffer_size` y `linger_timeout` en caliente, cliente `bin/client`.
-- Qué no: FQDN e IPv6 (REP 08), usuario/contraseña (`05 01 02` → `05 FF`), timeout de connect y de
-  inactividad (solo hay plazo tras un error), log, métricas (y por eso `STATS` y los comandos de usuarios
-  del admin responden 503), informe.
+- En `etapa-3-auth` además: autenticación usuario/contraseña (RFC 1929) exigida cuando hay `-u`, usuarios en
+  caliente por el admin (`USERS`, `ADDUSER`, `DELUSER`, `PASSWD`), `test/etapa3.sh`.
+- Qué no: FQDN e IPv6 (REP 08), timeout de connect y de inactividad (solo hay plazo tras un error), log,
+  métricas (y por eso `STATS` responde 503), informe.
 - Pendiente antes de la entrega: correr los tests en la VM aarch64 (se decidió mergear las Etapas 1 y 5 sin
   hacerlo, ver §7).
 - Siguiente: Etapa 2, en una rama `etapa-2` desde `main`. Primero el fix del aviso de DNS (§7),
   después IPv6 en CONNECTING, RESOLV con thread, iteración de `addrinfo`, errno → REP completo, timeout de
   connect con el mecanismo de plazos y `-l` con IPv6 en `main.c`.
 - Decisiones abiertas del grupo: `python3` como dependencia de test (§2.4, lo usan `test/etapa1.sh` y
-  `test/etapa5.sh`); `select` vs `poll` (§7); política de auth (¿con usuarios cargados se exige `0x02`?).
+  `test/etapa5.sh`); `select` vs `poll` (§7). Decidido en la Etapa 3: con usuarios cargados se exige `0x02`.
   Decidido: el protocolo de admin es texto por líneas (estilo POP3), ver `docs/protocolo-admin.txt`.
 
 ## 10. Referencias
