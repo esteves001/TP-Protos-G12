@@ -710,7 +710,7 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
     valgrind, smoke 5, etapa1 16, etapa2 19, etapa3 21, etapa4 20 y etapa5 26 `ok`; valgrind 0 errores;
     ASan/UBSan sin reportes.
     Sin tests unitarios para los hooks en `socks5nio.c` (no hay harness de la stm): los cubre `etapa4.sh`.
-  - Pendiente (etapa 6): `Listening on` / `Management on` todavía van a stdout.
+  - Resuelto en la Etapa 6 (Paso 6): `Listening on` / `Management on` van a stderr.
 - [x] Etapa 5 (cerrada 2026-12-05, rama `etapa-5-admin` → `main`): protocolo de admin, servidor,
   configuración en caliente y cliente.
   - `docs/protocolo-admin.txt` (versión 1), `config.{c,h}`, `admin_parser.{c,h}`, `admin.{c,h}`,
@@ -761,9 +761,8 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
 
 ### Estado actual (2026-12-06)
 
-- Ramas: `main` tiene las Etapas 1, 5, 3, 2 y 4 completas (merges de `etapa-1-proxy`, `etapa-5-admin` y
-  `etapa-3-auth` el 2026-12-05, y de `etapa-2`, `etapa-4-metricas-log` y `etapa-6` el 2026-12-06). Las
-  Etapas 1 a 6 están completas en `main`.
+- Ramas: `main` tiene las Etapas 1 a 6 completas (merges de `etapa-1-proxy`, `etapa-5-admin` y
+  `etapa-3-auth` el 2026-12-05, y de `etapa-2`, `etapa-4-metricas-log` y `etapa-6` el 2026-12-06).
 - Regla: el `AGENTS.md` de `main` refleja siempre el estado completo del proyecto, incluido el trabajo que
   todavía está en otras ramas. Cada vez que se actualiza en una rama, llevar el mismo archivo a `main`.
 - Qué funciona: proxy SOCKS5 hacia destinos IPv4, IPv6 y FQDN (resolución en un thread, prueba todas las
@@ -781,14 +780,16 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   cerrar cada etapa (ver §7).
 - Siguiente: Etapa 7 (informe: `docs/etapa6.md` y `docs/stress-resultados.md`
   ya tienen el material de escalabilidad, timeouts y stress).
-- Decisiones abiertas del grupo: `python3` como dependencia de test (§2.4, lo usan los scripts de `test/e2e/` salvo `smoke.sh`).
-  Decidido en la Etapa 6: `poll` + self-pipe en vez
-  de `pselect` + señal, `idle_timeout` único de 120 s, 8 sesiones de admin. Decidido en la Etapa 3: con
-  usuarios cargados se exige `0x02`.
-  Decidido: el protocolo de admin es texto por líneas (estilo POP3), ver `docs/protocolo-admin.txt`.
-  Decidido en la Etapa 2: al apagar se espera hasta 5 s a los threads de resolución en vez de cancelarlos
-  (§5, "DNS en thread"). Decidido en la Etapa 4: threads de resolución joinables (§5). Resuelto en la
-  Etapa 6: el falso positivo de valgrind en `pselect6` (ya no hay `pselect`).
+- Decisiones abiertas del grupo: `python3` como dependencia de test (§2.4, lo usan los scripts de
+  `test/e2e/` salvo `smoke.sh`).
+- Decisiones tomadas:
+  - Etapa 2: al apagar se espera hasta 5 s a los threads de resolución en vez de cancelarlos
+    (§5, "DNS en thread").
+  - Etapa 3: con usuarios cargados se exige `0x02`.
+  - Etapa 4: threads de resolución joinables (§5).
+  - Etapa 5: el protocolo de admin es texto por líneas (estilo POP3), ver `docs/protocolo-admin.txt`.
+  - Etapa 6: `poll` + self-pipe en vez de `pselect` + señal, `idle_timeout` único de 120 s, 8 sesiones de
+    admin. Resuelto también el falso positivo de valgrind en `pselect6` (ya no hay `pselect`).
 
 ## 10. Referencias
 
