@@ -81,8 +81,12 @@ https://claude.ai/artifact/QMrypgpZewyf7eTvTvWphU
 │   ├── unit/             *_test.c (libcheck: admin, admin_parser, auth, buffer, config, hello, log, metrics,
 │   │                     netutils, parser, parser_utils, passive, request, resolv, selector, stm, users),
 │   │                     tests.h (helpers cátedra)
-│   └── e2e/              smoke.sh, etapa1.sh a etapa6.sh, stress.sh (conexiones simultáneas y throughput)
+│   ├── e2e/              smoke.sh, etapa1.sh a etapa6.sh, stress.sh (conexiones simultáneas y throughput)
+│   └── bench/            mediciones para el informe: bench.sh (escala poll vs pselect, buffer_size, EMFILE;
+│                         markdown con repeticiones), loadgen.py (origin + generador). Los gráficos se arman
+│                         fuera del repo a partir del .md (ver docs/bench/README.md)
 ├── docs/
+│   ├── bench/                README y resultados de test/bench/bench.sh (resultados-<arch>.md + gráficos)
 │   ├── protocolo-admin.txt   especificación del protocolo de admin (estilo RFC, versión 1)
 │   ├── informe.pdf                                                     [pendiente, etapa 7]
 │   ├── cambios-esqueleto.md  registro de cambios sobre el código de la cátedra
@@ -124,6 +128,8 @@ test/e2e/etapa4.sh bin/socks5d 1080 [valgrind]  # registro de acceso en stdout (
 test/e2e/etapa5.sh bin/socks5d 1080 [valgrind]  # admin en :8080 (puerto + 7000): AUTH, códigos, CONFIG/SET, pipelining, cliente
 test/e2e/etapa6.sh bin/socks5d 1080 [valgrind]  # EMFILE, timeouts de inactividad, admin (timeout, límite, -a), stdout, 600 clientes
 test/e2e/stress.sh bin/socks5d 1080             # stress (~6 min): 1..2000 clientes × ulimit -n 1024/4096/524288 → tabla markdown
+test/bench/bench.sh bin/socks5d 1080 > docs/bench/resultados-$(uname -m).md   # informe (~20 min): escala poll vs pselect,
+                                                # buffer_size, EMFILE; 3 reps; compila d2ccc10 y 0f3a346 en un git worktree. Pasos para la VM: docs/bench/README.md
 
 # probar a mano
 curl --socks5-hostname juan:1234@127.0.0.1:1080 http://example.com   # manda el FQDN al proxy
