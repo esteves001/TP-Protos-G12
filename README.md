@@ -21,9 +21,11 @@ make clean && make debug   # -O0 -g -fsanitize=address,undefined (requiere clean
 Flags: `-std=c11 -pedantic -Wall -Wextra -D_POSIX_C_SOURCE=200809L`. Compila sin warnings.
 Las dependencias entre `.c` y headers se generan solas (`-MMD -MP`).
 
-Dependencias (Ubuntu): `build-essential git valgrind check pkg-config curl netcat-openbsd iperf3 xxd python3`
-(`python3` solo lo usan los scripts de `test/e2e/` salvo `smoke.sh`: origins locales y clientes de prueba).
-Target: Linux. macOS no es target.
+Dependencias (Ubuntu): `build-essential valgrind check pkg-config curl netcat-openbsd xxd python3`. Para
+compilar alcanza con `build-essential`; el resto es para los tests y las mediciones (`check` y `pkg-config`
+para `make test`; `valgrind`, `curl` y `netcat-openbsd` para los scripts de `test/e2e/`; `python3` para
+los origins locales, los clientes de prueba y el generador de carga de `test/e2e/` y `test/bench/`, todos
+salvo `smoke.sh`; `xxd` para probar el protocolo a mano). Target: Linux. macOS no es target.
 
 ## Verificar
 
