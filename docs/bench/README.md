@@ -17,17 +17,9 @@ make
 test/bench/bench.sh bin/socks5d 1080 > docs/bench/resultados-$(uname -m).md    # ~20 min
 ```
 
-Después, en cualquier máquina con matplotlib (no es dependencia del repo). Los gráficos no se versionan
-(`.gitignore`): se regeneran del `.md` cuando hacen falta.
-
-```sh
-python3 -m venv venv && venv/bin/pip install matplotlib
-venv/bin/python test/bench/plot.py docs/bench/resultados-aarch64.md             # -> *-escala.svg/pdf, *-buffer.*, *-emfile.*
-```
-
-`plot.py` imprime además las medianas en markdown, para pegar en el informe. Cada fila del `.md` de
-`bench.sh` es una corrida (columna `rep`); la mediana y el rango min–max los calcula `plot.py`.
-Diseño, variables y método: cabecera de `test/bench/bench.sh`.
+Los gráficos del informe se arman fuera del repo a partir de ese `.md` (cada fila es una corrida,
+columna `rep`; se grafica la mediana y el rango min–max de las repeticiones) y no se versionan
+(`.gitignore`). Diseño, variables y método: cabecera de `test/bench/bench.sh`.
 
 ## Para correrlo en la VM (instrucciones para Claude Code)
 
@@ -58,7 +50,7 @@ servidor. Pasos, en orden, desde la raíz del repo:
    `git fetch origin main`), corregir y repetir desde el paso 3. Si falló por código, **no arreglar**:
    anotar la salida completa y avisar.
 6. Commitear solo el resultado: `git add docs/bench/resultados-*.md && git commit -m "bench: resultados en la
-   VM aarch64" && git push`. Los gráficos se generan fuera de la VM con `plot.py`.
+   VM aarch64" && git push`. Los gráficos se generan fuera de la VM.
 
 Reportar: `uname -m`, `nproc`, `ulimit -n`, puerto usado, duración, la última línea del `.md` y cualquier
 comentario `<!-- -->` que haya quedado en el archivo.

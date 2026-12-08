@@ -83,7 +83,8 @@ https://claude.ai/artifact/QMrypgpZewyf7eTvTvWphU
 │   │                     tests.h (helpers cátedra)
 │   ├── e2e/              smoke.sh, etapa1.sh a etapa6.sh, stress.sh (conexiones simultáneas y throughput)
 │   └── bench/            mediciones para el informe: bench.sh (escala poll vs pselect, buffer_size, EMFILE;
-│                         markdown con repeticiones), loadgen.py (origin + generador), plot.py (md → SVG/PDF)
+│                         markdown con repeticiones), loadgen.py (origin + generador). Los gráficos se arman
+│                         fuera del repo a partir del .md (ver docs/bench/README.md)
 ├── docs/
 │   ├── bench/                README y resultados de test/bench/bench.sh (resultados-<arch>.md + gráficos)
 │   ├── protocolo-admin.txt   especificación del protocolo de admin (estilo RFC, versión 1)
@@ -129,7 +130,6 @@ test/e2e/etapa6.sh bin/socks5d 1080 [valgrind]  # EMFILE, timeouts de inactivida
 test/e2e/stress.sh bin/socks5d 1080             # stress (~6 min): 1..2000 clientes × ulimit -n 1024/4096/524288 → tabla markdown
 test/bench/bench.sh bin/socks5d 1080 > docs/bench/resultados-$(uname -m).md   # informe (~20 min): escala poll vs pselect,
                                                 # buffer_size, EMFILE; 3 reps; compila d2ccc10 y 0f3a346 en un git worktree. Pasos para la VM: docs/bench/README.md
-venv/bin/python test/bench/plot.py docs/bench/resultados-aarch64.md          # gráficos (matplotlib, local; docs/bench/README.md)
 
 # probar a mano
 curl --socks5-hostname juan:1234@127.0.0.1:1080 http://example.com   # manda el FQDN al proxy
