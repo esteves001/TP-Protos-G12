@@ -160,6 +160,29 @@ curl --socks5 127.0.0.1:1080 http://1.1.1.1                           # IP direc
 | Identidades de git de los integrantes (para `git log` y `git shortlog`) | `.mailmap` |
 | Binarios (`bin/socks5d`, `bin/client`) y objetos | `bin/` (ignorado por git) |
 
+## Entrega
+
+Grupo 12: Geronimo Naso Rodriguez (64177), Matias Sanchez Novelli (65741), Valentino Esteves (64335).
+
+La consigna (§3) pide un tarball que sea el producto de clonar el repositorio git, con su historia. Se
+genera desde la raíz del repo, con todo commiteado en `main`:
+
+```sh
+git clone --no-local . /tmp/TP-Protos-G12 && tar czf /tmp/TP-Protos-G12.tar.gz -C /tmp TP-Protos-G12
+tar tzf /tmp/TP-Protos-G12.tar.gz | grep -c '^TP-Protos-G12/bin/'    # 0: el clon no lleva bin/ ni archivos sin versionar
+```
+
+El tarball trae `.git/` (toda la historia) y solo lo versionado: ni `bin/`, ni gráficos, ni material de
+defensa (`.gitignore`). Para reproducir en una máquina limpia (Ubuntu):
+
+```sh
+tar xzf TP-Protos-G12.tar.gz && cd TP-Protos-G12
+sudo apt install build-essential valgrind check pkg-config curl netcat-openbsd xxd python3
+make                                     # bin/socks5d y bin/client
+make test                                # 17 suites de libcheck al 100 %
+test/e2e/smoke.sh bin/socks5d 1080       # 5 ok, SIGTERM: exit code 0
+```
+
 ## Materiales de la cátedra
 
 `selector`, `stm`, `buffer`, `parser`, `parser_utils`, `netutils`, `args`, `socks5nio` y `main` provienen
