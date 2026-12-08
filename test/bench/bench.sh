@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # bench.sh - mediciones para el informe: tres experimentos que justifican
 #            decisiones de diseño, con repeticiones, en una tabla markdown
-#            por experimento. Los gráficos los arma test/bench/plot.py a
-#            partir de ese markdown.
+#            por experimento. Los gráficos del informe se arman fuera del
+#            repo a partir de ese markdown.
 #
 # Uso: test/bench/bench.sh [bin/socks5d] [puerto] > docs/bench/resultados-<host>.md
 #
@@ -45,7 +45,7 @@
 # vez durante DURATION s desde un origin local (test/bench/loadgen.py). Las
 # repeticiones se intercalan (una vuelta completa por rep) para que una
 # deriva de la máquina no caiga toda sobre un punto. Cada fila es una
-# corrida; la mediana y el min/max los calcula plot.py.
+# corrida; la mediana y el min/max se calculan al graficar.
 #
 # Necesita Linux (/proc), python3, nc, getconf, taskset (opcional) y, para
 # los binarios viejos, correr desde un clon de git (`git worktree`). Tarda
