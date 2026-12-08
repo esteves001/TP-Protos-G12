@@ -23,7 +23,7 @@ try:
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter
+    from matplotlib.ticker import LogLocator, NullFormatter
 except ImportError:
     sys.exit("falta matplotlib: python3 -m venv venv && venv/bin/pip install matplotlib")
 
@@ -107,6 +107,8 @@ def style():
         "grid.linewidth": 0.6,
         "axes.axisbelow": True,
         "xtick.color": MUTED,
+        "xtick.labelsize": 8,
+        "ytick.labelsize": 8,
         "ytick.color": MUTED,
         "lines.linewidth": 1.6,
         "lines.markersize": 5,
@@ -128,9 +130,18 @@ def plot_series(ax, x, stats, color, label, marker="o"):
 
 
 def log_x(ax, values):
+    """Eje log con un tick por valor medido; se omite la etiqueta de los que
+    quedarían a menos de ~0.22 décadas del anterior (750 junto a 500 y 1000)."""
     ax.set_xscale("log")
+    labels, last = [], None
+    for v in values:
+        if last is None or math.log10(v) - math.log10(last) >= 0.22:
+            labels.append("%d" % v)
+            last = v
+        else:
+            labels.append("")
     ax.set_xticks(values)
-    ax.get_xaxis().set_major_formatter(FuncFormatter(lambda v, _: "%d" % v))
+    ax.set_xticklabels(labels)
     ax.xaxis.set_minor_locator(LogLocator(subs=()))
     ax.xaxis.set_minor_formatter(NullFormatter())
 
@@ -180,7 +191,7 @@ def plot_escala(rows, prefix, formats):
     labels = label_order(r[c_bin] for r in summ)
     ns = sorted({int(num(r[c_n])) for r in summ})
 
-    fig, axes = plt.subplots(2, 2, figsize=(9, 6.2))
+    fig, axes = plt.subplots(2, 2, figsize=(10.5, 6.4))
     titles = ["Conexiones atendidas a la vez", "Throughput total",
               "CPU del proxy durante la descarga", "Memoria (RSS pico)"]
     ylabels = ["conexiones", "MB/s", "% de un core", "MB"]
@@ -218,7 +229,7 @@ def plot_buffer(rows, prefix, formats):
     ns = sorted({int(num(r[c_n])) for r in summ})
     bs = sorted({int(num(r[c_b])) for r in summ})
 
-    fig, axes = plt.subplots(1, 2, figsize=(9, 3.4))
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.6))
     for ax, metric, title, ylabel in zip(axes, metrics[:2],
                                          ["Throughput total", "Memoria (RSS pico)"],
                                          ["MB/s", "MB"]):

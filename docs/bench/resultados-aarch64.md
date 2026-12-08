@@ -145,3 +145,48 @@ Binario actual con `ulimit -n` 4096; antes de cada corrida `SET buffer_size` por
 | sin pausa (0f3a346) | 3 | 58 | 22 | 64 | 92 | 0 |
 
 == bench: todo ok
+
+## Lectura
+
+**Entorno.** Esta corrida fue con la VM en **2 CPUs** (la de `docs/stress-resultados.md` tenía 6): el proxy
+solo en la CPU 0 y el generador más el origin apretados en la CPU 1. Por eso la CPU del proxy queda en
+85–90 % y nunca en 100 %: en los puntos con muchas conexiones (poll con 750–1000: 71–76 %) el que no da
+abasto es el generador, no el proxy, y el throughput ahí es una cota inferior. Las conclusiones de
+conexiones, memoria y EMFILE no dependen de eso; la curva de throughput con N ≥ 500 conviene repetirla con
+la VM en 4 o 6 CPUs (`EXPERIMENTS=escala`, ~10 min). El reloj de la VM estaba atrasado (la cabecera dice
+2026-11-27; la corrida fue el 2026-12-08).
+
+**escala: `poll` vs `pselect`.** Con `ulimit -n 4096`, el binario con `pselect` atiende como mucho
+**507–510 conexiones** aunque lleguen 750, 1000 o 2000 (las demás no reciben el REP 00 en 10 s: techo de
+`FD_SETSIZE` = 1024 fds, 2 por conexión); con `poll`, **750, 1000 y 2000 de 2000**, sin un solo error en
+las 3 repeticiones. Con 2000 clientes el binario viejo ni siquiera contesta `STATS` (celdas `?`): la
+sesión de admin tampoco consigue un fd < 1024. La memoria crece lineal, ~10 KB por conexión (21 MB con
+2000; `pselect` se queda en ~7,5 MB porque nunca pasa de 510).
+
+Costo: a igual cantidad de conexiones, `pselect` rinde entre 5 y 15 % más que `poll` (100 clientes:
+1801 vs 1643 MB/s; 500: 609 vs 522). Es consistente con que cada vuelta de `poll` arma y recorre un
+arreglo de N entradas, mientras que `select` recorre un bitmap fijo de 1024 bits; el binario actual además
+hace más trabajo por vuelta (sweep de plazos, timeouts de inactividad). Por encima de 510 la comparación
+de throughput no es directa: `pselect` reparte entre 510 conexiones (1,1 MB/s cada una) lo que `poll`
+reparte entre 750–2000 (0,16–0,4 MB/s cada una), y el generador de 1 core carga más con `poll`. Para el
+informe: `poll` cuesta ≲ 15 % de throughput con ≤ 500 conexiones y elimina el techo; la consigna pide
+500 simultáneas y con `pselect` el margen era de 10 conexiones.
+
+**buffer_size.** Con 1 cliente el throughput crece casi lineal con el buffer hasta 16 KB (520 → 930 →
+1590 → 2690 → 3610 MB/s: ×1,7 por duplicación) y después se aplana en ~3,5 GB/s con la CPU del proxy
+bajando a 50 %: ahí el límite es el generador. Con 100 clientes la rodilla está entre 8 y 16 KB (4 KB:
+1662, 8 KB: 1956, 16 KB: 2252, 32 KB: 2341 MB/s) y el RSS pasa de 4 a 5,7 MB. Con 500 clientes la curva
+no es monótona (2 KB: 735, 4 KB: 571, 8 KB: 517, luego 812 / 966 / 1028 con 16 / 32 / 64 KB), los rangos
+se solapan y el proxy está por debajo de 90 % de CPU: es la zona donde el generador de 1 core manda, así
+que esos puntos no sirven para ordenar tamaños cercanos. Lo que sí es claro: el RSS con 500 conexiones va
+de 4,3 MB (1 KB) a 37 MB (64 KB), ×8,6, mientras el throughput como mucho se triplica. (El RSS con 64 KB
+no llega a los 64 MB nominales porque cuenta páginas tocadas: bajo carga `recv` rara vez llena el buffer.)
+
+Lectura para el default: 4096 triplica el throughput de 1024 sin costo de memoria medible, y queda en el
+tramo donde cada duplicación todavía paga; 8–16 KB darían +20–35 % con pocas conexiones a cambio de 2–4×
+la memoria por conexión con muchas. Con estos datos no se justifica cambiarlo; sí justifican que sea
+configurable en caliente (`SET buffer_size`): pocas conexiones grandes → subirlo; muchas → dejarlo.
+
+**emfile.** Con 64 fds y 80 clientes, en las 3 repeticiones entran 58, quedan 22 en el backlog y el proxy
+tiene sus 64 fds ocupados en los dos binarios. Sin la pausa del accept el proxy gasta **92 %** de un core
+sin hacer nada (`accept` → `EMFILE` → el pasivo sigue listo → otra vuelta); con la pausa, **0 %**.

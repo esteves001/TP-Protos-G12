@@ -11,3 +11,8 @@ core
 # material de defensa, no va al repo
 docs/defensa-*.html
 docs/typ/
+
+# gráficos del bench: se generan con test/bench/plot.py a partir del .md, no se versionan
+docs/bench/*.svg
+docs/bench/*.pdf
+docs/bench/*.png

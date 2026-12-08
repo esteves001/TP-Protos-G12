@@ -17,7 +17,8 @@ make
 test/bench/bench.sh bin/socks5d 1080 > docs/bench/resultados-$(uname -m).md    # ~20 min
 ```
 
-Después, en cualquier máquina con matplotlib (no es dependencia del repo):
+Después, en cualquier máquina con matplotlib (no es dependencia del repo). Los gráficos no se versionan
+(`.gitignore`): se regeneran del `.md` cuando hacen falta.
 
 ```sh
 python3 -m venv venv && venv/bin/pip install matplotlib
