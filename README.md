@@ -3,7 +3,8 @@
 Servidor proxy SOCKSv5 (RFC 1928) con autenticación usuario/contraseña (RFC 1929), en C11,
 un solo thread, sockets no bloqueantes multiplexados con `poll` (sin el techo de 1024 fds de `select`).
 Incluye protocolo propio de administración/monitoreo y su cliente. Probado con 2000 clientes simultáneos
-(ver [`docs/stress-resultados.md`](docs/stress-resultados.md)).
+(mediciones en [`docs/bench/resultados-aarch64.md`](docs/bench/resultados-aarch64.md) y en la sección 7.2
+del informe).
 
 Guía completa de arquitectura, restricciones y convenciones: [`AGENTS.md`](AGENTS.md).
 Consigna de la cátedra: [`docs/consigna-20262-r0.txt`](docs/consigna-20262-r0.txt).
