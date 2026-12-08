@@ -147,6 +147,8 @@ curl --socks5 127.0.0.1:1080 http://1.1.1.1                           # IP direc
 | Cliente del protocolo de admin | `client/` |
 | Tests libcheck | `test/unit/` |
 | Pruebas de punta a punta (`smoke.sh`, `etapa1.sh` a `etapa6.sh`) y de stress (`stress.sh`) | `test/e2e/` |
+| Mediciones para el informe: `bench.sh` (poll vs pselect, `buffer_size`, EMFILE) y `loadgen.py` (origin y generador de carga) | `test/bench/` |
+| Resultados de `bench.sh` en la VM (`resultados-aarch64.md`) y cómo se generan (`README.md`); los gráficos del informe se arman fuera del repo a partir del `.md` | `docs/bench/` |
 | Resultados del stress (conexiones simultáneas, throughput, memoria) | `docs/stress-resultados.md` |
 | Decisiones, cambios y problemas de la Etapa 6 (`poll`, timeouts, stress) | `docs/etapa6.md` |
 | Cambios hechos al esqueleto de la cátedra | `docs/cambios-esqueleto.md` |
@@ -154,6 +156,8 @@ curl --socks5 127.0.0.1:1080 http://1.1.1.1                           # IP direc
 | Informe | `docs/informe.pdf` |
 | Consigna de la cátedra | `docs/consigna-20262-r0.txt` |
 | Patches originales del esqueleto (ya aplicados en la historia git) | `docs/patches/` |
+| Guía de arquitectura, restricciones, convenciones y estado del proyecto | `AGENTS.md` |
+| Identidades de git de los integrantes (para `git log` y `git shortlog`) | `.mailmap` |
 | Binarios (`bin/socks5d`, `bin/client`) y objetos | `bin/` (ignorado por git) |
 
 ## Materiales de la cátedra
