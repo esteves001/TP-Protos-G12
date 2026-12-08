@@ -44,6 +44,9 @@ test/e2e/etapa6.sh bin/socks5d 1080 [valgrind]  # sin fds (EMFILE), timeouts de 
                                                 # stdout solo con el registro, 600 clientes con fds > 1024
 test/e2e/stress.sh bin/socks5d 1080             # stress: 1 a 2000 clientes con ulimit -n 1024, 4096 y 524288 (~5 min)
 make clean && make debug && make test       # tests unitarios con ASan/UBSan; después los scripts de nuevo
+test/bench/bench.sh bin/socks5d 1080 > docs/bench/resultados-$(uname -m).md   # mediciones del informe (~20 min): poll vs
+                                                # pselect con 1 a 2000 clientes, buffer_size, CPU sin fds (EMFILE); 3 repeticiones,
+                                                # compila los binarios viejos en un git worktree; tabla markdown por experimento
 ```
 
 ## Ejecutar
