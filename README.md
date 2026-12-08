@@ -164,4 +164,5 @@ curl --socks5 127.0.0.1:1080 http://1.1.1.1                           # IP direc
 
 `selector`, `stm`, `buffer`, `parser`, `parser_utils`, `netutils`, `args`, `socks5nio` y `main` provienen
 del esqueleto de Juan F. Codagnone (ITBA, 2017–2018), aplicado vía los patches en `docs/patches/`.
-Cambios sobre ese código se documentan en el informe.
+Los cambios sobre ese código están en [`docs/cambios-esqueleto.md`](docs/cambios-esqueleto.md) y en la
+sección 3 del informe.
