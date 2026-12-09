@@ -781,9 +781,11 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
 - [x] Corrección post Etapa 6 (2026-12-09, rama `main`): deadlock con FQDN concurrentes (§7,
   `handle_block_notifications` despachaba con `resolution_mutex` tomado). `selector_test` 16 → 17,
   `etapa2.sh` 19 → 21 casos (300 FQDN a la vez + sigue atendiendo; el caso SIGTERM ya no espera para
-  siempre a un proxy trabado: a los 60 s `kill -9` y falla). Verificación pendiente en la VM (secuencia
-  de §4); en x86_64 (contenedor Ubuntu 25.04, gcc 14.2.0, valgrind 3.24.0) pasó `make test`, `etapa2.sh`
-  normal y bajo valgrind, y el repro (300 × 3 rondas × 10 proxies frescos, carga continua 120 s).
+  siempre a un proxy trabado: a los 60 s `kill -9` y falla). Verificado el 2026-12-09 en la VM aarch64
+  (Ubuntu 26.04, gcc 15.2.0, valgrind 3.26.0): `make test`, `etapa2.sh` normal y bajo valgrind sin
+  errores. En x86_64 (contenedor Ubuntu 25.04, gcc 14.2.0, valgrind 3.24.0) pasó además `make test` con
+  `CK_FORK=no`, valgrind y ASan/UBSan, `etapa2.sh` bajo ASan, smoke y etapa1 a etapa6, y el repro
+  (300 × 3 rondas × 10 proxies frescos, carga continua 120 s, 0 cuelgues).
 - [ ] Etapa 7: informe (11 secciones en orden), README, script de demo.
 - [ ] 2.ª entrega: sniffer de credenciales POP3 (requisito 9 de la consigna), probablemente apagable con `-N`.
 
@@ -804,8 +806,8 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   accept pausado sin fds, timeouts de inactividad (`idle_timeout`), admin con timeout, límite de sesiones y
   `-a` validado, stdout solo con el registro, stress test con resultados.
 - Qué no: informe (Etapa 7), `-N` (2.ª entrega).
-- 2026-12-09: corregido en `main` el deadlock del selector con FQDN concurrentes (§7). Falta correr la
-  secuencia de §4 en la VM aarch64 con ese cambio.
+- 2026-12-09: corregido en `main` el deadlock del selector con FQDN concurrentes (§7), verificado en la VM
+  aarch64 y en x86_64.
 - Verificado en las dos arquitecturas (x86_64 y VM aarch64) al cierre de la Etapa 6 (2026-12-06); repetir al
   cerrar cada etapa (ver §7).
 - Siguiente: Etapa 7 (informe: `docs/etapa6.md` y `docs/stress-resultados.md`
