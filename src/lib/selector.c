@@ -635,8 +635,20 @@ handle_block_notifications(fd_selector s) {
     struct selector_key key = {
         .s = s,
     };
+    // se saca la lista entera con el mutex tomado y se despacha sin él. El
+    // esqueleto llamaba a handle_block con resolution_mutex tomado, y un
+    // handler que a su vez espera a un thread que llama a
+    // selector_notify_block (que lo toma) se traba. En el proxy pasaba sin
+    // esperar a nadie: el thread de resolución avisa con el mutex de
+    // resolv.c tomado, y el handler (resolv_take) toma ese mismo mutex:
+    // dos locks en orden cruzado, el proceso entero quedaba trabado con
+    // varios FQDN a la vez (regresión en selector_test y etapa2.sh). Los
+    // avisos que lleguen mientras se despacha se encolan en una lista nueva
+    // y dejan su byte en el self-pipe: se atienden en la próxima vuelta.
     pthread_mutex_lock(&s->resolution_mutex);
     struct blocking_job* j = s->resolution_jobs;
+    s->resolution_jobs = 0;
+    pthread_mutex_unlock(&s->resolution_mutex);
     while (j != NULL) {
 
         // el fd pudo cerrarse y reusarse mientras corría el trabajo: solo se
@@ -653,8 +665,6 @@ handle_block_notifications(fd_selector s) {
         j = j->next;
         free(aux);
     }
-    s->resolution_jobs = 0;
-    pthread_mutex_unlock(&s->resolution_mutex);
 }
 
 

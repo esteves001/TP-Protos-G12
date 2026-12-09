@@ -558,6 +558,66 @@ START_TEST(test_selector_notify_block_wakes_select) {
 }
 END_TEST
 
+/*
+ * Regresión: handle_block_notifications despachaba handle_block con
+ * resolution_mutex tomado. Un handler que espera a un thread que avisa con
+ * selector_notify_block (que toma ese mutex) no termina nunca. En el proxy
+ * pasaba sin esperar a nadie: el thread de resolv.c avisa con su propio mutex
+ * tomado y el handler (resolv_take) toma ese mismo mutex, o sea dos locks en
+ * orden cruzado; con varios FQDN a la vez el proceso entero quedaba trabado
+ * (ni SIGTERM lo sacaba). Con el código viejo este test no termina: libcheck
+ * lo corta por timeout.
+ */
+static fd_selector nested_s;
+static int         nested_fd;
+
+static void *
+nested_notifier(void *arg) {
+    (void) arg;
+    selector_notify_block(nested_s, nested_fd, block_owner);
+    return NULL;
+}
+
+static void
+nested_block_callback(struct selector_key *key) {
+    block_calls++;
+    block_data = key->data;
+    if(block_calls == 1) {
+        // como resolv.c: desde el handler se espera a un thread que avisa
+        pthread_t t;
+        ck_assert_int_eq(0, pthread_create(&t, NULL, nested_notifier, NULL));
+        ck_assert_int_eq(0, pthread_join(t, NULL));
+    }
+}
+
+static const struct fd_handler nested_block_h = {
+    .handle_block = nested_block_callback,
+};
+
+START_TEST(test_selector_handle_block_waits_notifier) {
+    block_calls   = 0;
+    block_data    = NULL;
+    fd_selector s = selector_new(INITIAL_SIZE);
+    ck_assert_ptr_nonnull(s);
+
+    nested_s  = s;
+    nested_fd = 10;
+    ck_assert_uint_eq(SELECTOR_SUCCESS,
+                      selector_register(s, nested_fd, &nested_block_h, OP_NOOP, block_owner));
+    ck_assert_uint_eq(SELECTOR_SUCCESS, selector_notify_block(s, nested_fd, block_owner));
+
+    handle_block_notifications(s);
+    ck_assert_uint_eq(1, block_calls);
+
+    // el aviso que encoló el handler quedó para la próxima vuelta
+    handle_block_notifications(s);
+    ck_assert_uint_eq(2, block_calls);
+    ck_assert_ptr_eq(block_owner, block_data);
+
+    selector_destroy(s);
+}
+END_TEST
+
 /**
  * regresión: selector_fd_set_nio leía los flags con F_GETFD (flags del
  * descriptor, p. ej. FD_CLOEXEC) en vez de F_GETFL (flags de estado), y al
@@ -597,6 +657,7 @@ suite(void) {
     tcase_add_test(tc, test_selector_notify_block_unregistered_fd);
     tcase_add_test(tc, test_selector_notify_block_before_first_select);
     tcase_add_test(tc, test_selector_notify_block_wakes_select);
+    tcase_add_test(tc, test_selector_handle_block_waits_notifier);
     tcase_add_test(tc, test_selector_fd_above_fd_setsize);
     tcase_add_test(tc, test_selector_register_fd_equal_to_capacity);
     tcase_add_test(tc, test_selector_select_with_last_fd);

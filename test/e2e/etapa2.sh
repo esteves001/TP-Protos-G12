@@ -46,7 +46,13 @@
 #  16. otro proxy sin -l (escucha en 0.0.0.0 y ::): llega por 127.0.0.1
 #  17. el mismo, por [::1]
 #  18. ese proxy termina con 0 (bajo valgrind: sin errores ni leaks)
-#  19. SIGTERM -> el proxy termina con 0 (bajo valgrind: sin errores ni leaks)
+#  19. 300 requests ATYP 03 (localhost) a la vez: todos REP 00. Regresión:
+#      el selector despachaba handle_block con su mutex de avisos tomado y
+#      el thread de resolución avisaba con el mutex de resolv.c tomado, que
+#      el handler (resolv_take) también toma: dos locks en orden cruzado, el
+#      proxy entero quedaba trabado (ni SIGTERM lo sacaba)
+#  20. después de eso sigue atendiendo (curl con IP literal)
+#  21. SIGTERM -> el proxy termina con 0 (bajo valgrind: sin errores ni leaks)
 set -u
 
 BIN=${1:-bin/socks5d}
@@ -383,9 +389,60 @@ else
 fi
 stop_extra "el proxy sin -l"
 
-# ---------------------------------------------------------------- 19. SIGTERM
+# ---------------------------------------------------------------- 19. FQDN a la vez
+n=300
+got=$(python3 - "$PORT" "$ORIGIN_PORT" "$n" <<'PY'
+import socket, struct, sys, threading
+proxy, origin, n = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+res = [None] * n
+def one(i):
+    try:
+        s = socket.create_connection(("127.0.0.1", proxy), timeout=60)
+        s.sendall(b"\x05\x01\x00")
+        if s.recv(2) != b"\x05\x00":
+            res[i] = "hello"
+            return
+        s.sendall(b"\x05\x01\x00\x03\x09localhost" + struct.pack("!H", origin))
+        r = s.recv(4)
+        res[i] = "ok" if len(r) == 4 and r[1] == 0 else "rep=" + r.hex()
+        s.close()
+    except Exception as e:
+        res[i] = type(e).__name__
+ts = [threading.Thread(target=one, args=(i,)) for i in range(n)]
+for t in ts:
+    t.start()
+for t in ts:
+    t.join()
+bad = [r for r in res if r != "ok"]
+print(n - len(bad), *sorted(set(bad)))
+PY
+)
+if [ "${got%% *}" = "$n" ]; then
+    ok "$n requests FQDN a la vez: todos REP 00"
+else
+    bad "$n requests FQDN a la vez: solo ${got%% *} REP 00 (${got#* })"
+fi
+
+# ---------------------------------------------------------------- 20. sigue atendiendo
+got=$(curl -sS -m 10 $SOCKS "http://127.0.0.1:$ORIGIN_PORT/index.txt" 2>&1)
+if [ "$got" = "hola-mundo" ]; then
+    ok "después de los $n FQDN a la vez sigue atendiendo"
+else
+    bad "después de los $n FQDN a la vez: '$got'"
+fi
+
+# ---------------------------------------------------------------- 21. SIGTERM
 proxy_alive || bad "el proxy murió durante las pruebas"
 kill -TERM "$proxy_pid"
+# un proxy trabado en un mutex no atiende la señal: no esperarlo para siempre
+for _ in $(seq 1 600); do
+    kill -0 "$proxy_pid" 2>/dev/null || break
+    sleep 0.1
+done
+if kill -0 "$proxy_pid" 2>/dev/null; then
+    echo "     el proxy no terminó en 60 s tras SIGTERM (trabado): kill -9"
+    kill -9 "$proxy_pid"
+fi
 wait "$proxy_pid"; rc=$?
 proxy_pid=
 if [ $rc -eq 0 ]; then

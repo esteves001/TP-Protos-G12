@@ -202,10 +202,10 @@ Salida esperada:
 | # | Qué mirar | Esperado |
 |---|---|---|
 | 1, 10 | líneas con `warning:` o `error:` | ninguna |
-| 2, 10 | una línea `100%: Checks: N, Failures: 0, Errors: 0` por suite | 17 suites: admin_parser 23, admin 34, auth 22, buffer 1, config 22, hello 7, log 11, metrics 19, netutils 2, parser 1, parser_utils 1, passive 4, request 27, resolv 6, selector 16, stm 1, users 34. `resolv` puede fallar en la VM por un DNS lento (ver abajo) |
+| 2, 10 | una línea `100%: Checks: N, Failures: 0, Errors: 0` por suite | 17 suites: admin_parser 23, admin 34, auth 22, buffer 1, config 22, hello 7, log 11, metrics 19, netutils 2, parser 1, parser_utils 1, passive 4, request 27, resolv 6, selector 17, stm 1, users 34. `resolv` puede fallar en la VM por un DNS lento (ver abajo) |
 | 3 | líneas `ok` / `FAIL` | 5 `ok`, 0 `FAIL`; `SIGTERM: exit code 0` |
 | 4 | última línea | `== etapa1: todo ok` (16 `ok`; el caso `http://1.1.1.1` se salta sin internet) |
-| 4b, 10b | última línea | `== etapa2: todo ok` (19 `ok`; necesita loopback IPv6). Los casos 8 y 13 dicen si ejercitan la iteración (solo si `localhost` resuelve primero a `::1`) |
+| 4b, 10b | última línea | `== etapa2: todo ok` (21 `ok`; necesita loopback IPv6). Los casos 8 y 13 dicen si ejercitan la iteración (solo si `localhost` resuelve primero a `::1`) |
 | 5, 11 | última línea | `== etapa3: todo ok` (21 `ok`) |
 | 5b, 11b | última línea | `== etapa4: todo ok` (20 `ok`; necesita `date -d`, GNU) |
 | 6, 12 | última línea | `== etapa5: todo ok` (26 `ok`) |
@@ -314,6 +314,11 @@ Etapa 5 el aviso era `pthread_kill` con SIGALRM y `pselect`; ver `docs/etapa6.md
   `resolv_take` devuelve false si ese job todavía no terminó (el aviso era de un job abandonado y el
   `struct socks5` volvió del pool con el mismo fd). Sin ese guard, `stm_handler_block` aborta en un
   estado sin `on_block_ready`.
+- El selector despacha `handle_block` **sin** `resolution_mutex` tomado (corregido el 2026-12-09, ver §7):
+  `resolv_take` toma el mutex de `resolv.c`, que el thread tiene tomado mientras avisa con
+  `selector_notify_block` (que toma `resolution_mutex`). Con el despacho bajo el mutex eran dos locks en
+  orden cruzado y el proxy entero se trababa con varios FQDN a la vez. Regla: ningún callback ajeno se
+  llama con un mutex tomado.
 - El FQDN pedido sigue en `s->client.request.request.dest_addr.fqdn` hasta `copy_start` (la unión
   `client` se pisa en COPY): por eso el log de acceso se escribe en `request_reply`, al decidir el REP.
 - **Apagado (decisión de la Etapa 2): se espera a los threads, con tope de 5 s.** Un job abandonado (venció
@@ -575,6 +580,17 @@ esto el loop quedaba al 100 % de CPU. Ver `docs/etapa6.md` §1.3.
   los estados quedó como `TODO(etapa-1)`. Además `hello_process` no enviaba el `05 FF` antes de cerrar,
   `d->method` quedaba sin inicializar y `main.c` salía con código 1 en la terminación normal. Todo documentado
   en `docs/cambios-esqueleto.md`.
+- `handle_block_notifications` (selector.c) llamaba a `handle_block` con `resolution_mutex` tomado. Con el
+  estado RESOLV eso era un **deadlock** real: el thread de `resolv.c` avisa con su mutex tomado
+  (`selector_notify_block` → toma `resolution_mutex`) y el handler (`resolv_take`) toma el mutex de
+  `resolv.c` con `resolution_mutex` tomado. Si un `getaddrinfo` terminaba mientras el selector despachaba un
+  lote de ≥ 2 avisos, main y ese thread quedaban en `futex_wait` para siempre: el proxy no atendía nada
+  más y SIGTERM no lo sacaba (hacía falta `kill -9`). Reproducido 10 de 10 con 300 requests FQDN
+  simultáneos y confirmado con Helgrind (`lock order violated`, stacks `resolv_thread →
+  selector_notify_block` vs `selector_select → socksv5_block → resolv_block → resolv_take`) y vgdb.
+  **Corregido** el 2026-12-09: la lista de avisos se saca bajo el mutex y se despacha sin él. Regresión en
+  `selector_test.c` (17; con el código viejo no termina) y `etapa2.sh` casos 19-20 (300 FQDN a la vez,
+  después sigue atendiendo). Detalle en `docs/cambios-esqueleto.md`. Va al informe (bug del esqueleto).
 - Sigue pendiente: `-N` en `args.c`.
 - La VM de referencia es aarch64, pero la cátedra probablemente corrija en **x86_64**. Antes de la entrega hay
   que correr toda la secuencia de §4 en las dos arquitecturas. Al cierre de la Etapa 3 (2026-12-05) la
@@ -762,6 +778,12 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
     ASan/UBSan); smoke 5, etapa1 16, etapa2 19, etapa3 21, etapa4 20, etapa5 26 y etapa6 31 `ok` (bajo
     valgrind 29 + 2 `skip`); valgrind 0 errores y sin leaks; ASan/UBSan sin reportes; 9b limpio (30 de 30).
     `stress.sh` completo en las dos arquitecturas: `== stress: todo ok`.
+- [x] Corrección post Etapa 6 (2026-12-09, rama `main`): deadlock con FQDN concurrentes (§7,
+  `handle_block_notifications` despachaba con `resolution_mutex` tomado). `selector_test` 16 → 17,
+  `etapa2.sh` 19 → 21 casos (300 FQDN a la vez + sigue atendiendo; el caso SIGTERM ya no espera para
+  siempre a un proxy trabado: a los 60 s `kill -9` y falla). Verificación pendiente en la VM (secuencia
+  de §4); en x86_64 (contenedor Ubuntu 25.04, gcc 14.2.0, valgrind 3.24.0) pasó `make test`, `etapa2.sh`
+  normal y bajo valgrind, y el repro (300 × 3 rondas × 10 proxies frescos, carga continua 120 s).
 - [ ] Etapa 7: informe (11 secciones en orden), README, script de demo.
 - [ ] 2.ª entrega: sniffer de credenciales POP3 (requisito 9 de la consigna), probablemente apagable con `-N`.
 
@@ -782,6 +804,8 @@ Mantener esta sección al día. Marcar con `[x]` lo terminado.
   accept pausado sin fds, timeouts de inactividad (`idle_timeout`), admin con timeout, límite de sesiones y
   `-a` validado, stdout solo con el registro, stress test con resultados.
 - Qué no: informe (Etapa 7), `-N` (2.ª entrega).
+- 2026-12-09: corregido en `main` el deadlock del selector con FQDN concurrentes (§7). Falta correr la
+  secuencia de §4 en la VM aarch64 con ese cambio.
 - Verificado en las dos arquitecturas (x86_64 y VM aarch64) al cierre de la Etapa 6 (2026-12-06); repetir al
   cerrar cada etapa (ver §7).
 - Siguiente: Etapa 7 (informe: `docs/etapa6.md` y `docs/stress-resultados.md`

@@ -66,6 +66,26 @@ Formato: archivo, qué se cambió, por qué, commit.
   `signal` de `struct selector_init` (y `struct fdselector` el
   `selector_thread`). Elimina la carrera señal/espera que dejaba `poll` y
   el falso positivo `pselect6(sig)` de valgrind (AGENTS.md §7).
+- `handle_block_notifications` despachaba `handle_block` con
+  `resolution_mutex` tomado (2026-12-09, después de la Etapa 6). Ahora saca
+  la lista de avisos entera bajo el mutex, lo suelta y despacha sin él; los
+  avisos que lleguen mientras tanto quedan en una lista nueva y su byte en
+  el self-pipe hace que se atiendan en la próxima vuelta. Con el código
+  original había dos locks en orden cruzado: el thread de `resolv.c` avisa
+  (`selector_notify_block`, que toma `resolution_mutex`) con su propio
+  mutex tomado, y el handler (`resolv_block` → `resolv_take`) toma ese
+  mismo mutex con `resolution_mutex` tomado. Si un thread terminaba su
+  `getaddrinfo` mientras el selector despachaba un lote de dos o más
+  avisos, los dos quedaban esperando para siempre y el proxy entero dejaba
+  de atender (ni SIGTERM lo sacaba: el handler marca `done` pero el loop
+  nunca vuelve). Reproducido 10 de 10 con 300 requests FQDN simultáneos;
+  Helgrind lo marca como `lock order violated` con los dos stacks. No lo
+  pescaban los e2e (FQDN de a uno; los 600 clientes de `etapa6.sh` usan IP
+  literal) ni Helgrind sobre `resolv_test` (su `handle_block` no llama a
+  `resolv_take`). Regresión: `test_selector_handle_block_waits_notifier`
+  (`selector_test.c`, con el código viejo no termina y libcheck lo corta
+  por timeout) y `etapa2.sh` casos 19-20. Regla que deja: nunca llamar a
+  un callback ajeno con un mutex tomado.
 
 ## stm.h
 
