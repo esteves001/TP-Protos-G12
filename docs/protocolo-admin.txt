@@ -11,12 +11,11 @@ Resumen
    Este documento especifica el protocolo de texto que usa el servidor
    proxy SOCKSv5 del Grupo 12 para exponer métricas, administrar los
    usuarios del proxy y cambiar su configuración en tiempo de ejecución,
-   sin reiniciarlo.  También describe lo que el cliente de referencia
-   (bin/client) espera del servidor.
+   sin reiniciarlo.
 
 Tabla de contenidos
 
-   1.  Introducción y objetivos
+   1.  Introducción
    2.  Terminología
    3.  Transporte
    4.  Autenticación
@@ -28,24 +27,12 @@ Tabla de contenidos
    10. Referencias
 
 
-1.  Introducción y objetivos
+1.  Introducción
 
-   La consigna del trabajo (secciones 1.6, 1.7 y 2.5) pide que el
-   servidor permita recolectar métricas, manejar usuarios y cambiar la
-   configuración en tiempo de ejecución, mediante un protocolo propio
-   documentado y una aplicación cliente.
-
-   Objetivos de diseño:
-
-   o  Que se pueda operar a mano con herramientas estándar (nc, telnet),
-      sin un cliente especial.
-
-   o  Que el servidor lo implemente con el mismo modelo que el proxy: un
-      solo thread, sockets no bloqueantes, lecturas y escrituras
-      parciales, un parser incremental y memoria acotada por conexión.
-
-   o  Que el formato sea simple de analizar: líneas de texto de largo
-      acotado, con la convención de respuestas de POP3 [RFC1939].
+   El protocolo permite consultar métricas del servidor proxy,
+   administrar sus usuarios y cambiar su configuración mientras está en
+   ejecución.  Es un protocolo de texto por líneas; las respuestas siguen
+   la convención de POP3 [RFC1939].
 
 2.  Terminología
 
@@ -54,8 +41,8 @@ Tabla de contenidos
    "OPCIONAL" en este documento se interpretan como se describe en el
    RFC 2119 [RFC2119].
 
-   Servidor: el proceso socks5d, que atiende este protocolo en un puerto
-   distinto del de SOCKS.
+   Servidor: el servidor proxy SOCKSv5, que atiende este protocolo en un
+   puerto distinto del de SOCKS.
 
    Cliente: cualquier programa que se conecta a ese puerto.
 
@@ -67,50 +54,52 @@ Tabla de contenidos
 
 3.  Transporte
 
-   El protocolo corre sobre TCP.  Por defecto el servidor escucha en
-   127.0.0.1, puerto 8080.  La dirección se cambia con la opción -L y el
-   puerto con -P del servidor.  La dirección DEBE ser una dirección
-   literal IPv4 o IPv6 (por ejemplo 127.0.0.1, 0.0.0.0, ::1 o ::): el
-   servidor no resuelve nombres para este socket.
+   El protocolo corre sobre TCP.  El puerto por defecto es 8080.
 
    El texto es ASCII.  Cada línea que envía el servidor termina en CRLF.
    El servidor DEBE aceptar líneas terminadas en CRLF y también en LF
    solo.  Un CR que no está inmediatamente antes del LF es un error de
    sintaxis.
 
-   El largo máximo de una línea es 512 bytes, contando el fin de línea.
-   Si una línea del cliente lo excede, el servidor responde
-   "-ERR 413 ...", descarta los bytes hasta el próximo LF inclusive y la
-   sesión sigue normalmente.
+   El largo máximo de una línea es 512 bytes, incluidos el CR (si lo
+   hay) y el LF.  Si una línea del cliente lo excede, el servidor
+   responde "-ERR 413 ...", descarta los bytes hasta el próximo LF
+   inclusive y la sesión sigue normalmente.
 
    El servidor DEBE procesar varios comandos que lleguen en un mismo
    segmento TCP (pipelining) y comandos que lleguen fragmentados en
    varios segmentos.  Las respuestas se envían en el mismo orden que los
-   comandos.  El servidor no lee un comando nuevo hasta terminar de
-   enviar la respuesta del anterior, así que un cliente que manda muchos
-   comandos sin leer las respuestas queda frenado por el control de flujo
-   de TCP.
+   comandos.  El servidor PUEDE dejar de leer comandos nuevos mientras
+   no haya terminado de enviar la respuesta del anterior: un cliente que
+   envía muchos comandos sin leer las respuestas puede quedar frenado
+   por el control de flujo de TCP.
 
    El servidor PUEDE atender varias conexiones de administración a la
    vez.  Cada una tiene su propia sesión y su propio estado de
-   autenticación.  Este servidor atiende hasta 8 a la vez: a una
-   conexión más le envía, en lugar del saludo,
+   autenticación.  El servidor PUEDE limitar la cantidad de sesiones
+   simultáneas: a una conexión que supera el límite le envía, en
+   lugar del saludo,
 
       -ERR 429 demasiadas sesiones de administracion
 
    y la cierra.
 
-   Al establecerse la conexión, el servidor envía un saludo:
+   Al establecerse la conexión, el servidor envía un saludo: una línea
+   "+OK", opcionalmente seguida de un texto, por ejemplo:
 
       +OK socks5d admin v1
 
+   El texto del saludo es informativo, como cualquier <texto> (sección
+   5.2): esta versión del protocolo no negocia versiones.
+
    La sesión termina cuando el cliente envía QUIT, cuando cierra la
    conexión, cuando falla la autenticación tres veces (sección 4), ante
-   un error de entrada/salida o por inactividad.  Inactividad: una sesión
-   sin autenticar se cierra a los idle_timeout segundos (sección 6.5) de
-   establecida la conexión, mande lo que mande el cliente; una sesión
-   autenticada se cierra si pasan idle_timeout segundos sin que el
-   cliente mande nada.  El servidor cierra sin enviar nada.
+   un error de entrada/salida o por inactividad.  Una sesión sin
+   autenticar se cierra a los idle_timeout segundos (sección 6.5) de
+   establecida la conexión, aunque el cliente siga enviando datos.  Una
+   sesión autenticada se cierra si pasan idle_timeout segundos sin que
+   el cliente envíe nada.  En los dos casos el servidor cierra sin
+   enviar ninguna respuesta.
 
 4.  Autenticación
 
@@ -119,10 +108,10 @@ Tabla de contenidos
    "-ERR 401 ..." sin ejecutarlo.  Los errores de sintaxis (400) y de
    largo (413) se informan igual en cualquier estado.
 
-   La credencial de administración es única y se fija al arrancar el
-   servidor con la opción -a <usuario>:<clave>.  Es independiente de los
-   usuarios del proxy SOCKS.  Si el servidor arranca sin -a, el servicio
-   escucha igual pero todo AUTH falla.
+   La credencial de administración es única (un usuario y una clave) y
+   la fija el operador del servidor.  Es independiente de los usuarios
+   del proxy SOCKS.  Si el servidor no tiene una credencial configurada,
+   todo AUTH falla.
 
    AUTH con la credencial correcta deja la sesión autenticada.  Un AUTH
    incorrecto responde "-ERR 403 ..." y deja la sesión sin autenticar,
@@ -130,23 +119,47 @@ Tabla de contenidos
    sesión, el servidor responde "-ERR 403 ...", termina de enviar la
    respuesta y cierra la conexión.
 
+   La figura 1 resume los estados de una sesión.
+
+         conexión establecida
+                  |
+                  v
+         +----------------+    AUTH correcto     +-------------+
+         | sin autenticar | -------------------> | autenticada |
+         |                | <------------------- |             |
+         +----------------+   AUTH incorrecto    +-------------+
+                  |                                     |
+                  +-----------+             +-----------+
+                              |             |
+                              v             v
+                         +-----------------------+
+                         |        cerrada        |
+                         +-----------------------+
+
+                   Figura 1: estados de una sesión
+
+   Un AUTH incorrecto en una sesión sin autenticar la deja en ese
+   estado.  Desde cualquiera de los dos estados se pasa a "cerrada" con
+   QUIT, con el tercer AUTH incorrecto de la sesión, al vencer el plazo
+   de inactividad (sección 3), ante un error de entrada/salida o cuando
+   el cliente cierra la conexión.
+
 5.  Formato de los mensajes
 
 5.1.  Comandos
 
    Un comando es una línea con una palabra clave seguida de cero o más
-   argumentos:
+   argumentos.  La palabra clave, igual que un argumento, es una
+   secuencia de bytes en el rango 0x21 a 0x7E.
 
-      comando   = *SP palabra *( 1*SP argumento ) *SP [CR] LF
-      palabra   = 1*( %x21-7E )
-      argumento = 1*255( %x21-7E )
-      SP        = %x20
+      AUTH admin secreto
+      SET buffer_size 8192
 
    La palabra clave no distingue mayúsculas de minúsculas: STATS, stats
-   y Stats son el mismo comando.  Los argumentos sí las distinguen.  Los
-   argumentos se separan con uno o más espacios; los espacios al
-   principio y al final de la línea se ignoran.  Una línea vacía o con
-   solo espacios es un error de sintaxis.
+   y Stats son el mismo comando.  Los argumentos sí las distinguen.  La
+   palabra clave y los argumentos se separan con uno o más espacios
+   (0x20); los espacios al principio y al final de la línea se ignoran.
+   Una línea vacía o con solo espacios es un error de sintaxis.
 
    Son errores de sintaxis, respondidos con "-ERR 400 ...":
 
@@ -167,7 +180,9 @@ Tabla de contenidos
       -ERR <código> <texto>
 
    <código> son tres dígitos decimales (sección 7).  <texto> es una
-   descripción para humanos: los clientes NO DEBEN depender de él.
+   descripción para humanos: los clientes NO DEBEN depender de él.  En
+   una línea "-ERR" el texto es obligatorio; en una línea "+OK" es
+   opcional.
 
    Los comandos STATS, USERS y CONFIG responden, si tienen éxito, con una
    respuesta multilínea: la línea "+OK", cero o más líneas de datos y una
@@ -183,10 +198,9 @@ Tabla de contenidos
    sacar ese punto agregado al leer.  Una línea que es exactamente "."
    marca el fin de la respuesta.
 
-   El servidor genera las respuestas multilínea de a partes, a medida
-   que se van enviando: si la tabla correspondiente cambia mientras se
-   envía la respuesta (por ejemplo, otra sesión borra un usuario), el
-   listado puede no reflejar un único instante.
+   Si los datos cambian mientras se envía una respuesta multilínea (por
+   ejemplo, otra sesión borra un usuario), el listado puede no reflejar
+   un único instante.
 
 6.  Comandos
 
@@ -219,8 +233,8 @@ Tabla de contenidos
       <nombre> <valor>
 
    <nombre> es un argumento (sección 2) y <valor> un entero decimal sin
-   signo.  El servidor DEBE incluir, como mínimo, las métricas que pide
-   la consigna, con estos nombres:
+   signo.  El servidor DEBE incluir, como mínimo, las siguientes
+   métricas:
 
       historic_connections   conexiones SOCKS aceptadas desde el
                              arranque
@@ -232,8 +246,7 @@ Tabla de contenidos
    conocen.  Las métricas son volátiles: se pierden al reiniciar el
    servidor.
 
-   Si el servidor no tiene módulo de métricas, responde
-   "-ERR 503 ...".
+   Un servidor que no lleva métricas responde "-ERR 503 ...".
 
 6.4.  Usuarios del proxy
 
@@ -241,8 +254,18 @@ Tabla de contenidos
    clientes SOCKS (RFC 1929 [RFC1929]).  Los cambios valen para las
    autenticaciones SOCKS que empiecen después del cambio; las conexiones
    ya autenticadas no se ven afectadas.  Todos requieren autenticación.
-   Si el servidor no tiene tabla de usuarios, todos responden
-   "-ERR 503 ...".
+   Un servidor que no administra usuarios responde "-ERR 503 ..." a
+   todos.
+
+   El nombre y la clave de un usuario viajan como argumentos (sección
+   2), así que este protocolo no puede administrar usuarios cuyo nombre
+   o clave contenga espacios u otros bytes fuera del rango 0x21 a 0x7E,
+   aunque RFC 1929 los permita.
+
+   Mientras la tabla tiene al menos un usuario, el proxy exige
+   usuario/contraseña a las conexiones SOCKS nuevas.  Si la tabla queda
+   vacía (por ejemplo, al borrar el último usuario con DELUSER), el
+   proxy pasa a aceptar conexiones SOCKS nuevas sin autenticación.
 
 6.4.1.  USERS
 
@@ -259,7 +282,8 @@ Tabla de contenidos
 
 6.4.3.  DELUSER <usuario>
 
-   Borra un usuario.
+   Borra un usuario.  Si era el último, el proxy deja de exigir
+   autenticación (sección 6.4).
 
       +OK
       -ERR 404 usuario inexistente
@@ -277,43 +301,41 @@ Tabla de contenidos
    mayúsculas de minúsculas.  Los valores son enteros decimales sin
    signo, escritos solo con dígitos.
 
+   Las claves que definen plazos se aplican a los plazos que empiecen
+   después del cambio.  El servidor PUEDE aplicar cualquiera de esos
+   plazos con hasta un segundo de demora.
+
    Claves definidas en esta versión:
 
    buffer_size
-      Tamaño en bytes de cada uno de los dos buffers de una conexión
-      SOCKS (cliente->origen y origen->cliente).  Rango 1024 a 65536.
-      Valor inicial 4096.  Se aplica a las conexiones que se acepten
-      después del cambio: las conexiones abiertas conservan el tamaño con
-      el que se crearon.
+      Tamaño en bytes del buffer que el servidor usa para cada sentido
+      de una conexión SOCKS.  Rango 1024 a 65536.  Valor inicial 4096.
+      Se aplica a las conexiones que se acepten después del cambio: las
+      conexiones abiertas conservan el tamaño con el que se crearon.
 
    linger_timeout
-      Segundos que el servidor espera el cierre del cliente después de
-      enviarle una respuesta de error SOCKS (o después de un error de
-      entrada/salida con el otro extremo) antes de cerrar la conexión por
-      su cuenta.  Rango 1 a 9.  Valor inicial 5.  El servidor revisa estos
-      plazos una vez por segundo, así que el cierre ocurre a lo sumo un
-      segundo después del plazo: con el máximo de 9 se sigue cumpliendo
-      el límite de 10 segundos de RFC 1928 [RFC1928] sección 6.  Se
-      aplica a los plazos que se fijen después del cambio.
+      Segundos que el servidor espera a que el cliente SOCKS cierre la
+      conexión después de un error (una respuesta de error SOCKS o un
+      error con el otro extremo) antes de cerrarla él.  Rango 1 a 9.
+      Valor inicial 5.
 
    connect_timeout
       Segundos que el servidor espera la resolución del nombre de un
-      destino FQDN y, por separado, cada intento de conexión a una de sus
-      direcciones (o a la dirección IPv4/IPv6 pedida).  Si la resolución
-      no termina a tiempo responde REP 04; si un intento no termina a
-      tiempo prueba la próxima dirección y, si no quedan, responde REP 06.
-      Rango 1 a 60.  Valor inicial 10.  Como linger_timeout, se revisa una
-      vez por segundo y se aplica a los plazos que se fijen después del
-      cambio.
+      destino y, por separado, cada intento de conexión al destino.
+      Si vence la resolución, el servidor responde al cliente SOCKS con
+      REP 04 (host unreachable); si vence un intento, prueba la
+      siguiente dirección del destino y, si no quedan, responde con
+      REP 06 (TTL expired) [RFC1928].  Rango 1 a 60.  Valor inicial
+      10.
 
    idle_timeout
       Segundos de inactividad tolerados.  Una conexión SOCKS tiene ese
-      plazo desde que se acepta para completar la negociación (saludo,
-      autenticación y pedido); el plazo no se renueva con cada byte.  Ya
-      establecido el túnel, se cierra si pasan esos segundos sin que
-      viaje ningún byte en ninguna dirección.  También rige las sesiones
-      de este protocolo (sección 3).  Rango 1 a 3600.  Valor inicial 120.  Se revisa una vez por
-      segundo y se aplica a los plazos que se fijen después del cambio.
+      plazo, desde que se acepta, para completar la negociación
+      (saludo, autenticación y pedido); el plazo no se renueva con cada
+      byte.  Ya establecido el túnel, la conexión se cierra si pasan
+      esos segundos sin que viaje ningún byte en ninguna dirección.
+      También rige las sesiones de este protocolo (sección 3).  Rango 1
+      a 3600.  Valor inicial 120.
 
    Versiones futuras PUEDEN agregar claves.  Los clientes DEBEN ignorar
    las que no conocen al leer CONFIG.
@@ -352,7 +374,8 @@ Tabla de contenidos
    503     la operación no está disponible en este servidor
    507     la tabla de usuarios está llena
 
-   Ante un "-ERR" el comando no tuvo ningún efecto.
+   Ante un "-ERR" el comando no tuvo ningún efecto, salvo en el caso de
+   AUTH (sección 4).
 
 8.  Ejemplos de sesión
 
@@ -373,6 +396,12 @@ Tabla de contenidos
       S: connect_timeout 10
       S: idle_timeout 120
       S: .
+      C: STATS
+      S: +OK
+      S: historic_connections 15
+      S: current_connections 2
+      S: bytes_transferred 1048576
+      S: .
       C: SET buffer_size 8192
       S: +OK
       C: SET buffer_size 100
@@ -392,7 +421,8 @@ Tabla de contenidos
       S: +OK chau
 
    En el listado de USERS, el usuario ".oculto" viaja con un punto
-   agregado.
+   agregado.  STATS muestra solo las tres métricas obligatorias; un
+   servidor puede enviar más (sección 6.3.1).
 
 8.2.  Pipelining
 
@@ -413,44 +443,35 @@ Tabla de contenidos
       C: <600 bytes sin LF> ... LF
       S: -ERR 413 linea demasiado larga
 
-8.4.  Cliente de referencia
-
-      $ bin/client -a admin:secreto config
-      buffer_size 4096
-      linger_timeout 5
-      connect_timeout 10
-      idle_timeout 120
-      $ bin/client -a admin:secreto set buffer_size 70000
-      -ERR 422 valor invalido o fuera de rango
-      $ echo $?
-      1
-
 9.  Consideraciones de seguridad
 
    El protocolo viaja en texto plano: la credencial de administración y
    las claves de los usuarios del proxy (ADDUSER, PASSWD) se pueden
-   capturar en la red.  Por eso el servidor escucha por defecto solo en
-   127.0.0.1.  Exponerlo en otra interfaz NO DEBERÍA hacerse fuera de una
-   red de confianza o sin un túnel cifrado (por ejemplo SSH).
-
-   La credencial se pasa por línea de comandos y queda visible para otros
-   usuarios del sistema (ps).
+   capturar en la red.  Por eso el servicio DEBERÍA escuchar solo en la
+   interfaz local (127.0.0.1 o ::1).  Exponerlo en otra interfaz NO
+   DEBERÍA hacerse fuera de una red de confianza o sin un túnel cifrado
+   (por ejemplo SSH).
 
    Cada sesión admite como mucho tres AUTH fallidos antes de que el
    servidor la cierre.  Esto frena los intentos dentro de una conexión,
    pero no limita la cantidad de conexiones: un atacante puede abrir
    conexiones nuevas.
 
-   Las sesiones simultáneas están limitadas (sección 3) y una sesión sin
-   autenticar dura como mucho idle_timeout segundos, aunque el cliente
-   siga mandando: abrir conexiones sin autenticarse no agota los
-   descriptores del servidor.  A cambio, quien ocupe las 8 sesiones deja
-   afuera al administrador hasta que venzan.
+   Una sesión sin autenticar dura como mucho idle_timeout segundos,
+   aunque el cliente siga enviando datos, y la cantidad de sesiones
+   simultáneas puede estar limitada (sección 3): abrir conexiones sin
+   autenticarse no agota los recursos del servidor.  A cambio, quien
+   ocupe todas las sesiones deja afuera al administrador hasta que
+   venzan.
 
-   Cada conexión usa memoria acotada (dos buffers de 512 bytes y el
-   estado del parser), y una línea demasiado larga se descarta sin
-   acumularla.  Un cliente no puede hacer crecer la memoria del servidor
-   mandando líneas largas ni muchos comandos seguidos.
+   Borrar el último usuario del proxy lo deja abierto: las conexiones
+   SOCKS nuevas se aceptan sin autenticación (sección 6.4).  Un
+   administrador que quiere reemplazar a todos los usuarios DEBERÍA
+   agregar los nuevos antes de borrar los viejos.
+
+   Una línea que supera el largo máximo se descarta a medida que llega,
+   así que un cliente no puede hacer crecer la memoria del servidor
+   mandando líneas largas.
 
 10.  Referencias
 
